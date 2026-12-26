@@ -48,11 +48,42 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 #include <intrin.h>
 #endif
 
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+#define RAPIDOBJ_HAS_AVX512BW 1
+#endif
+
+#if defined(__AVX2__)
+#define RAPIDOBJ_HAS_AVX2 1
+#endif
+
 #if defined(__AVX2__) || defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <immintrin.h>
 #define RAPIDOBJ_HAS_SSE2 1
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(_M_X64)
+#define RAPIDOBJ_X86_64 1
+#if !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#endif
+#endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
+#define RAPIDOBJ_HAS_NEON 1
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define RAPIDOBJ_NOINLINE __declspec(noinline)
+#define RAPIDOBJ_TARGET_AVX2 __declspec(noinline)
+#define RAPIDOBJ_TARGET_AVX512BW __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define RAPIDOBJ_NOINLINE __attribute__((noinline))
+#define RAPIDOBJ_TARGET_AVX2 __attribute__((noinline, target("avx2,bmi,popcnt")))
+#define RAPIDOBJ_TARGET_AVX512BW __attribute__((noinline, target("avx512f,avx512bw,avx2,bmi,popcnt")))
+#else
+#define RAPIDOBJ_NOINLINE
+#define RAPIDOBJ_TARGET_AVX2
+#define RAPIDOBJ_TARGET_AVX512BW
 #endif
 
 #if defined(__linux__) || defined(__EMSCRIPTEN__)
@@ -4395,39 +4426,204 @@ inline unsigned PopCount64(uint64_t v) noexcept
 #endif
 }
 
-inline void StreamFenceNT() noexcept
+#if defined(RAPIDOBJ_X86_64)
+inline int DetectCpuSimdLevel() noexcept
 {
-#if defined(__AVX2__) || defined(RAPIDOBJ_HAS_SSE2)
-    _mm_sfence();
+    unsigned int ecx = 0;
+    unsigned int ebx = 0;
+#if defined(_MSC_VER)
+    int regs[4]{};
+    __cpuid(regs, 0);
+    if (static_cast<unsigned int>(regs[0]) < 7u) {
+        return 0;
+    }
+    __cpuid(regs, 1);
+    ecx = static_cast<unsigned int>(regs[2]);
+#else
+    unsigned int eax = 0;
+    unsigned int edx = 0;
+    __cpuid(0, eax, ebx, ecx, edx);
+    if (eax < 7u) {
+        return 0;
+    }
+    __cpuid(1, eax, ebx, ecx, edx);
+#endif
+    // Require POPCNT (ECX bit 23), OSXSAVE (ECX bit 27), and AVX (ECX bit 28)
+    constexpr unsigned int kReq1 = (1u << 23) | (1u << 27) | (1u << 28);
+    if ((ecx & kReq1) != kReq1) {
+        return 0;
+    }
+
+    uint64_t xcr0 = 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+    xcr0 = _xgetbv(0);
+#else
+    unsigned int xlo = 0;
+    unsigned int xhi = 0;
+    __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(xlo), "=d"(xhi) : "c"(0));
+    xcr0 = static_cast<uint64_t>(xlo) | (static_cast<uint64_t>(xhi) << 32);
+#endif
+    if ((xcr0 & 0x06ULL) != 0x06ULL) {
+        return 0;
+    }
+
+#if defined(_MSC_VER)
+    __cpuidex(regs, 7, 0);
+    ebx = static_cast<unsigned int>(regs[1]);
+#else
+    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+#endif
+    // Require BMI1 (EBX bit 3) and AVX2 (EBX bit 5)
+    constexpr unsigned int kReqAvx2 = (1u << 3) | (1u << 5);
+    if ((ebx & kReqAvx2) != kReqAvx2) {
+        return 0;
+    }
+    // Check AVX-512F (EBX bit 16) + AVX-512BW (EBX bit 30) + OS opmask/ZMM state (0xE6)
+    constexpr unsigned int kReqAvx512 = (1u << 16) | (1u << 30);
+    if (((xcr0 & 0xE6ULL) == 0xE6ULL) && ((ebx & kReqAvx512) == kReqAvx512)) {
+        return 2;
+    }
+    return 1;
+}
+
+inline int GetCpuSimdLevel() noexcept
+{
+#if defined(RAPIDOBJ_HAS_AVX512BW)
+    return 2;
+#else
+    static const int level = DetectCpuSimdLevel();
+    return level;
 #endif
 }
+#endif
+
+inline void StreamFenceNT() noexcept
+{
+#if defined(RAPIDOBJ_HAS_SSE2)
+    _mm_sfence();
+#elif defined(RAPIDOBJ_HAS_NEON)
+    std::atomic_thread_fence(std::memory_order_release);
+#endif
+}
+
+#if defined(RAPIDOBJ_X86_64)
+RAPIDOBJ_TARGET_AVX512BW inline void StreamCopyNT_AVX512(uint8_t* dst, const uint8_t* src, size_t bytes) noexcept
+{
+    const uintptr_t mis = reinterpret_cast<uintptr_t>(dst) & 63u;
+    if (mis != 0) {
+        const size_t head = 64u - static_cast<size_t>(mis);
+        std::memcpy(dst, src, head);
+        dst += head;
+        src += head;
+        bytes -= head;
+    }
+    while (bytes >= 64) {
+        __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(src));
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(dst), v);
+        dst += 64;
+        src += 64;
+        bytes -= 64;
+    }
+    if (bytes > 0) {
+        std::memcpy(dst, src, bytes);
+    }
+}
+
+RAPIDOBJ_TARGET_AVX2 inline void StreamCopyNT_AVX2(uint8_t* dst, const uint8_t* src, size_t bytes) noexcept
+{
+    const uintptr_t mis = reinterpret_cast<uintptr_t>(dst) & 63u;
+    if (mis != 0) {
+        const size_t head = 64u - static_cast<size_t>(mis);
+        std::memcpy(dst, src, head);
+        dst += head;
+        src += head;
+        bytes -= head;
+    }
+    while (bytes >= 64) {
+        __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
+        __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 32));
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst), v0);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + 32), v1);
+        dst += 64;
+        src += 64;
+        bytes -= 64;
+    }
+    if (bytes > 0) {
+        std::memcpy(dst, src, bytes);
+    }
+}
+
+RAPIDOBJ_TARGET_AVX512BW inline void StreamFill32NT_AVX512(int32_t* dst, size_t count, int32_t bits) noexcept
+{
+    const uintptr_t mis = reinterpret_cast<uintptr_t>(dst) & 63u;
+    if (mis != 0) {
+        size_t head = (64u - static_cast<size_t>(mis)) / 4u;
+        if (head > count) {
+            head = count;
+        }
+        for (size_t i = 0; i < head; ++i) {
+            dst[i] = bits;
+        }
+        dst += head;
+        count -= head;
+    }
+    const __m512i v = _mm512_set1_epi32(bits);
+    while (count >= 16) {
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(dst), v);
+        dst += 16;
+        count -= 16;
+    }
+    if (count > 0) {
+        std::fill_n(dst, count, bits);
+    }
+}
+
+RAPIDOBJ_TARGET_AVX2 inline void StreamFill32NT_AVX2(int32_t* dst, size_t count, int32_t bits) noexcept
+{
+    const uintptr_t mis = reinterpret_cast<uintptr_t>(dst) & 63u;
+    if (mis != 0) {
+        size_t head = (64u - static_cast<size_t>(mis)) / 4u;
+        if (head > count) {
+            head = count;
+        }
+        for (size_t i = 0; i < head; ++i) {
+            dst[i] = bits;
+        }
+        dst += head;
+        count -= head;
+    }
+    const __m256i v = _mm256_set1_epi32(bits);
+    while (count >= 16) {
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst), v);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + 8), v);
+        dst += 16;
+        count -= 16;
+    }
+    if (count > 0) {
+        std::fill_n(dst, count, bits);
+    }
+}
+#endif
 
 // Copies bytes using 64-byte cache-line-aligned non-temporal streaming stores (zero RFO, zero false sharing).
 inline void StreamCopyNT(void* dst_v, const void* src_v, size_t bytes) noexcept
 {
     auto*       dst = static_cast<uint8_t*>(dst_v);
     const auto* src = static_cast<const uint8_t*>(src_v);
-#if defined(__AVX2__)
+#if defined(RAPIDOBJ_X86_64)
     if (bytes >= 128) {
-        const uintptr_t mis = reinterpret_cast<uintptr_t>(dst) & 63u;
-        if (mis != 0) {
-            const size_t head = 64u - static_cast<size_t>(mis);
-            std::memcpy(dst, src, head);
-            dst += head;
-            src += head;
-            bytes -= head;
+        const int lvl = GetCpuSimdLevel();
+        if (lvl >= 2) {
+            StreamCopyNT_AVX512(dst, src, bytes);
+            return;
         }
-        while (bytes >= 64) {
-            __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
-            __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 32));
-            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst), v0);
-            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + 32), v1);
-            dst += 64;
-            src += 64;
-            bytes -= 64;
+        if (lvl >= 1) {
+            StreamCopyNT_AVX2(dst, src, bytes);
+            return;
         }
     }
-#elif defined(RAPIDOBJ_HAS_SSE2)
+#endif
+#if defined(RAPIDOBJ_HAS_SSE2)
     if (bytes >= 128) {
         const uintptr_t mis = reinterpret_cast<uintptr_t>(dst) & 63u;
         if (mis != 0) {
@@ -4451,6 +4647,39 @@ inline void StreamCopyNT(void* dst_v, const void* src_v, size_t bytes) noexcept
             bytes -= 64;
         }
     }
+#elif defined(RAPIDOBJ_HAS_NEON) && (defined(__clang__) || defined(__GNUC__))
+    if (bytes >= 128) {
+        const uintptr_t mis = reinterpret_cast<uintptr_t>(dst) & 63u;
+        if (mis != 0) {
+            const size_t head = 64u - static_cast<size_t>(mis);
+            std::memcpy(dst, src, head);
+            dst += head;
+            src += head;
+            bytes -= head;
+        }
+        while (bytes >= 64) {
+            uint64x2_t v0 = vld1q_u64(reinterpret_cast<const uint64_t*>(src));
+            uint64x2_t v1 = vld1q_u64(reinterpret_cast<const uint64_t*>(src + 16));
+            uint64x2_t v2 = vld1q_u64(reinterpret_cast<const uint64_t*>(src + 32));
+            uint64x2_t v3 = vld1q_u64(reinterpret_cast<const uint64_t*>(src + 48));
+#if defined(__clang__)
+            __builtin_nontemporal_store(v0, reinterpret_cast<uint64x2_t*>(dst));
+            __builtin_nontemporal_store(v1, reinterpret_cast<uint64x2_t*>(dst + 16));
+            __builtin_nontemporal_store(v2, reinterpret_cast<uint64x2_t*>(dst + 32));
+            __builtin_nontemporal_store(v3, reinterpret_cast<uint64x2_t*>(dst + 48));
+#else
+            __asm__ __volatile__(
+                "stnp %q0, %q1, [%4]\n\t"
+                "stnp %q2, %q3, [%4, #32]"
+                :
+                : "w"(v0), "w"(v1), "w"(v2), "w"(v3), "r"(dst)
+                : "memory");
+#endif
+            dst += 64;
+            src += 64;
+            bytes -= 64;
+        }
+    }
 #endif
     if (bytes > 0) {
         std::memcpy(dst, src, bytes);
@@ -4461,31 +4690,22 @@ template <typename T>
 inline void StreamFill32NT(T* dst, size_t count, T value) noexcept
 {
     static_assert(sizeof(T) == 4);
-#if defined(__AVX2__)
+#if defined(RAPIDOBJ_X86_64)
     if (count >= 32) {
-        uintptr_t mis = reinterpret_cast<uintptr_t>(dst) & 63u;
-        if (mis != 0) {
-            size_t head = (64u - static_cast<size_t>(mis)) / 4u;
-            if (head > count) {
-                head = count;
-            }
-            for (size_t i = 0; i < head; ++i) {
-                dst[i] = value;
-            }
-            dst += head;
-            count -= head;
-        }
         int32_t bits = 0;
         std::memcpy(&bits, &value, 4);
-        const __m256i v = _mm256_set1_epi32(bits);
-        while (count >= 16) {
-            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst), v);
-            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + 8), v);
-            dst += 16;
-            count -= 16;
+        const int lvl = GetCpuSimdLevel();
+        if (lvl >= 2) {
+            StreamFill32NT_AVX512(reinterpret_cast<int32_t*>(dst), count, bits);
+            return;
+        }
+        if (lvl >= 1) {
+            StreamFill32NT_AVX2(reinterpret_cast<int32_t*>(dst), count, bits);
+            return;
         }
     }
-#elif defined(RAPIDOBJ_HAS_SSE2)
+#endif
+#if defined(RAPIDOBJ_HAS_SSE2)
     if (count >= 32) {
         uintptr_t mis = reinterpret_cast<uintptr_t>(dst) & 63u;
         if (mis != 0) {
@@ -4507,6 +4727,42 @@ inline void StreamFill32NT(T* dst, size_t count, T value) noexcept
             _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 4), v);
             _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 8), v);
             _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 12), v);
+            dst += 16;
+            count -= 16;
+        }
+    }
+#elif defined(RAPIDOBJ_HAS_NEON) && (defined(__clang__) || defined(__GNUC__))
+    if (count >= 32) {
+        uintptr_t mis = reinterpret_cast<uintptr_t>(dst) & 63u;
+        if (mis != 0) {
+            size_t head = (64u - static_cast<size_t>(mis)) / 4u;
+            if (head > count) {
+                head = count;
+            }
+            for (size_t i = 0; i < head; ++i) {
+                dst[i] = value;
+            }
+            dst += head;
+            count -= head;
+        }
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, 4);
+        const uint64x2_t v = vreinterpretq_u64_u32(vdupq_n_u32(bits));
+        while (count >= 16) {
+            uint8_t* dp = reinterpret_cast<uint8_t*>(dst);
+#if defined(__clang__)
+            __builtin_nontemporal_store(v, reinterpret_cast<uint64x2_t*>(dp));
+            __builtin_nontemporal_store(v, reinterpret_cast<uint64x2_t*>(dp + 16));
+            __builtin_nontemporal_store(v, reinterpret_cast<uint64x2_t*>(dp + 32));
+            __builtin_nontemporal_store(v, reinterpret_cast<uint64x2_t*>(dp + 48));
+#else
+            __asm__ __volatile__(
+                "stnp %q0, %q0, [%1]\n\t"
+                "stnp %q0, %q0, [%1, #32]"
+                :
+                : "w"(v), "r"(dp)
+                : "memory");
+#endif
             dst += 16;
             count -= 16;
         }
@@ -4548,7 +4804,17 @@ struct StreamStage final {
 
 inline const char* FindNewlineFast(const char* p, const char* end) noexcept
 {
-#if defined(__AVX2__)
+#if defined(RAPIDOBJ_HAS_AVX512BW)
+    const __m512i vnl = _mm512_set1_epi8('\n');
+    while (p + 64 <= end) {
+        const __m512i v    = _mm512_loadu_si512(reinterpret_cast<const void*>(p));
+        const uint64_t mask = static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(v, vnl));
+        if (mask != 0) {
+            return p + CountTrailingZeros64(mask);
+        }
+        p += 64;
+    }
+#elif defined(RAPIDOBJ_HAS_AVX2)
     const __m256i vnl = _mm256_set1_epi8('\n');
     while (p + 32 <= end) {
         __m256i  v    = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
@@ -4568,16 +4834,14 @@ inline const char* FindNewlineFast(const char* p, const char* end) noexcept
         }
         p += 16;
     }
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#elif defined(RAPIDOBJ_HAS_NEON)
     const uint8x16_t vnl = vdupq_n_u8(static_cast<uint8_t>('\n'));
     while (p + 16 <= end) {
-        uint8x16_t cmp = vceqq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(p)), vnl);
-        if (vmaxvq_u8(cmp) != 0) {
-            for (int k = 0; k < 16; ++k) {
-                if (p[k] == '\n') {
-                    return p + k;
-                }
-            }
+        const uint8x16_t cmp  = vceqq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(p)), vnl);
+        const uint8x8_t  nib  = vshrn_n_u16(vreinterpretq_u16_u8(cmp), 4);
+        const uint64_t   mask = vget_lane_u64(vreinterpret_u64_u8(nib), 0);
+        if (mask != 0) {
+            return p + (CountTrailingZeros64(mask) >> 2);
         }
         p += 16;
     }
@@ -8493,13 +8757,240 @@ FillIdsRangeFast(T* dst, const std::vector<FillSrc<T>>& src, size_t size, size_t
     }
 }
 
-#if defined(__AVX2__)
+#if defined(RAPIDOBJ_X86_64) || defined(RAPIDOBJ_HAS_NEON)
+
 #if defined(_MSC_VER) && !defined(__clang__)
-__declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
+#define RAPIDOBJ_FAST_CTZ64(m) ([](uint64_t x) noexcept -> unsigned { unsigned long i = 0; _BitScanForward64(&i, x); return static_cast<unsigned>(i); }(m))
+#define RAPIDOBJ_FAST_POPCNT64(m) static_cast<unsigned>(__popcnt64(m))
+#else
+#define RAPIDOBJ_FAST_CTZ64(m) static_cast<unsigned>(__builtin_ctzll(m))
+#define RAPIDOBJ_FAST_POPCNT64(m) static_cast<unsigned>(__builtin_popcountll(m))
 #endif
-inline const char* ScanDirectPass1BlocksAVX2(
+
+// Shared 64-byte bitmask draining engine instantiated per ISA backend (AVX-512BW, AVX2, ARM64 NEON).
+#define RAPIDOBJ_SCAN_PASS1_64B_BODY(CLASSIFY_64_CODE)                                                                 \
+    constexpr uint8_t kLineNone    = 0;                                                                                \
+    constexpr uint8_t kLinePos     = 1;                                                                                \
+    constexpr uint8_t kLineVt      = 2;                                                                                \
+    constexpr uint8_t kLineVn      = 3;                                                                                \
+    constexpr uint8_t kLineFace    = 4;                                                                                \
+    constexpr uint8_t kLineComment = 5;                                                                                \
+    size_t      line_count         = out_line_count;                                                                   \
+    size_t      pos_count          = out_pos_count;                                                                    \
+    size_t      vt_count           = out_vt_count;                                                                     \
+    size_t      vn_count           = out_vn_count;                                                                     \
+    size_t      face_count         = out_face_count;                                                                   \
+    size_t      mesh_idx_count     = out_mesh_idx_count;                                                               \
+    bool        has_colors         = out_has_colors;                                                                   \
+    bool        has_neg            = out_has_neg;                                                                      \
+    const char* blk                = p;                                                                                \
+    const char* line_start         = p;                                                                                \
+    uint64_t    prev_was_ws        = 1ULL;                                                                             \
+    uint8_t     line_kind          = kLineNone;                                                                        \
+    size_t      cur_toks           = 0;                                                                                \
+    bool        cur_neg            = false;                                                                            \
+    bool        exit_simd          = false;                                                                            \
+    while (blk + 64 <= end) {                                                                                          \
+        uint64_t nl_mask = 0;                                                                                          \
+        uint64_t ws_mask = 0;                                                                                          \
+        uint64_t mn_mask = 0;                                                                                          \
+        CLASSIFY_64_CODE                                                                                               \
+        const uint64_t tok_starts = (~ws_mask) & ((ws_mask << 1) | prev_was_ws);                                       \
+        prev_was_ws               = ws_mask >> 63;                                                                     \
+        unsigned pos              = 0;                                                                                 \
+        if (line_kind != kLineNone) {                                                                                  \
+            if (nl_mask == 0) {                                                                                        \
+                if (RAPIDOBJ_UNLIKELY(static_cast<size_t>((blk + 64) - line_start) > kMaxLineLength)) {                \
+                    out_has_error = true;                                                                              \
+                    return end;                                                                                        \
+                }                                                                                                      \
+                if (line_kind == kLineFace) {                                                                          \
+                    cur_toks += RAPIDOBJ_FAST_POPCNT64(tok_starts);                                                    \
+                    cur_neg |= (mn_mask != 0);                                                                         \
+                } else if (line_kind == kLinePos && !has_colors) {                                                     \
+                    cur_toks += RAPIDOBJ_FAST_POPCNT64(tok_starts);                                                    \
+                }                                                                                                      \
+                blk += 64;                                                                                             \
+                continue;                                                                                              \
+            }                                                                                                          \
+            const unsigned nl_pos    = RAPIDOBJ_FAST_CTZ64(nl_mask);                                                   \
+            const uint64_t head_mask = (nl_pos == 0) ? 0ULL : ((1ULL << nl_pos) - 1ULL);                               \
+            if (RAPIDOBJ_UNLIKELY(static_cast<size_t>((blk + nl_pos) - line_start) > kMaxLineLength)) {                \
+                out_has_error = true;                                                                                  \
+                return end;                                                                                            \
+            }                                                                                                          \
+            if (line_kind == kLineFace) {                                                                              \
+                cur_toks += RAPIDOBJ_FAST_POPCNT64(tok_starts & head_mask);                                            \
+                cur_neg |= ((mn_mask & head_mask) != 0);                                                               \
+                if (RAPIDOBJ_UNLIKELY(cur_toks < kMinVerticesInFace || cur_toks > kMaxVerticesInFace)) {               \
+                    out_has_error = true;                                                                              \
+                    return end;                                                                                        \
+                }                                                                                                      \
+                mesh_idx_count += cur_toks;                                                                            \
+                ++face_count;                                                                                          \
+                has_neg |= cur_neg;                                                                                    \
+            } else if (line_kind == kLinePos) {                                                                        \
+                if (RAPIDOBJ_LIKELY(!has_colors)) {                                                                    \
+                    cur_toks += RAPIDOBJ_FAST_POPCNT64(tok_starts & head_mask);                                        \
+                    if (RAPIDOBJ_UNLIKELY(cur_toks > 3)) {                                                             \
+                        has_colors = true;                                                                             \
+                    }                                                                                                  \
+                }                                                                                                      \
+                ++pos_count;                                                                                           \
+            } else if (line_kind == kLineVt) {                                                                         \
+                ++vt_count;                                                                                            \
+            } else if (line_kind == kLineVn) {                                                                         \
+                ++vn_count;                                                                                            \
+            }                                                                                                          \
+            ++line_count;                                                                                              \
+            nl_mask &= (nl_mask - 1ULL);                                                                               \
+            pos       = nl_pos + 1;                                                                                    \
+            line_kind = kLineNone;                                                                                     \
+        }                                                                                                              \
+        bool recenter = false;                                                                                         \
+        while (pos < 64) {                                                                                             \
+            if (pos >= 62) {                                                                                           \
+                if (blk + pos + 64 <= end) {                                                                           \
+                    blk += pos;                                                                                        \
+                    prev_was_ws = 1ULL;                                                                                \
+                    recenter    = true;                                                                                \
+                } else {                                                                                               \
+                    p         = blk + pos;                                                                             \
+                    exit_simd = true;                                                                                  \
+                }                                                                                                      \
+                break;                                                                                                 \
+            }                                                                                                          \
+            const char ch = blk[pos];                                                                                  \
+            if (ch == 'v') {                                                                                           \
+                const char ch1 = blk[pos + 1];                                                                         \
+                if (ch1 == ' ' || ch1 == '\t') {                                                                       \
+                    const unsigned payload_pos = pos + 2;                                                              \
+                    if (nl_mask != 0) {                                                                                \
+                        const unsigned nl_pos = RAPIDOBJ_FAST_CTZ64(nl_mask);                                          \
+                        if (RAPIDOBJ_LIKELY(!has_colors)) {                                                            \
+                            const uint64_t seg_mask = ((1ULL << nl_pos) - 1ULL) & ((~0ULL) << payload_pos);            \
+                            if (RAPIDOBJ_UNLIKELY(RAPIDOBJ_FAST_POPCNT64(tok_starts & seg_mask) > 3)) {                \
+                                has_colors = true;                                                                     \
+                            }                                                                                          \
+                        }                                                                                              \
+                        ++pos_count;                                                                                   \
+                        ++line_count;                                                                                  \
+                        nl_mask &= (nl_mask - 1ULL);                                                                   \
+                        pos = nl_pos + 1;                                                                              \
+                        continue;                                                                                      \
+                    }                                                                                                  \
+                    line_start = blk + pos;                                                                            \
+                    line_kind  = kLinePos;                                                                             \
+                    cur_toks =                                                                                         \
+                        has_colors ? size_t(0) : RAPIDOBJ_FAST_POPCNT64(tok_starts & ((~0ULL) << payload_pos));         \
+                    break;                                                                                             \
+                } else if (ch1 == 't' && (blk[pos + 2] == ' ' || blk[pos + 2] == '\t')) {                              \
+                    if (nl_mask != 0) {                                                                                \
+                        const unsigned nl_pos = RAPIDOBJ_FAST_CTZ64(nl_mask);                                          \
+                        ++vt_count;                                                                                    \
+                        ++line_count;                                                                                  \
+                        nl_mask &= (nl_mask - 1ULL);                                                                   \
+                        pos = nl_pos + 1;                                                                              \
+                        continue;                                                                                      \
+                    }                                                                                                  \
+                    line_start = blk + pos;                                                                            \
+                    line_kind  = kLineVt;                                                                              \
+                    break;                                                                                             \
+                } else if (ch1 == 'n' && (blk[pos + 2] == ' ' || blk[pos + 2] == '\t')) {                              \
+                    if (nl_mask != 0) {                                                                                \
+                        const unsigned nl_pos = RAPIDOBJ_FAST_CTZ64(nl_mask);                                          \
+                        ++vn_count;                                                                                    \
+                        ++line_count;                                                                                  \
+                        nl_mask &= (nl_mask - 1ULL);                                                                   \
+                        pos = nl_pos + 1;                                                                              \
+                        continue;                                                                                      \
+                    }                                                                                                  \
+                    line_start = blk + pos;                                                                            \
+                    line_kind  = kLineVn;                                                                              \
+                    break;                                                                                             \
+                } else {                                                                                               \
+                    out_has_error = true;                                                                              \
+                    return end;                                                                                        \
+                }                                                                                                      \
+            } else if (ch == 'f') {                                                                                    \
+                if (blk[pos + 1] == ' ' || blk[pos + 1] == '\t') {                                                     \
+                    const unsigned payload_pos = pos + 2;                                                              \
+                    if (nl_mask != 0) {                                                                                \
+                        const unsigned nl_pos   = RAPIDOBJ_FAST_CTZ64(nl_mask);                                        \
+                        const uint64_t seg_mask = ((1ULL << nl_pos) - 1ULL) & ((~0ULL) << payload_pos);                \
+                        const size_t   cnt      = RAPIDOBJ_FAST_POPCNT64(tok_starts & seg_mask);                       \
+                        if (RAPIDOBJ_UNLIKELY(cnt < kMinVerticesInFace || cnt > kMaxVerticesInFace)) {                 \
+                            out_has_error = true;                                                                      \
+                            return end;                                                                                \
+                        }                                                                                              \
+                        mesh_idx_count += cnt;                                                                         \
+                        ++face_count;                                                                                  \
+                        has_neg |= ((mn_mask & seg_mask) != 0);                                                        \
+                        ++line_count;                                                                                  \
+                        nl_mask &= (nl_mask - 1ULL);                                                                   \
+                        pos = nl_pos + 1;                                                                              \
+                        continue;                                                                                      \
+                    }                                                                                                  \
+                    const uint64_t tail_mask = (~0ULL) << payload_pos;                                                 \
+                    line_start               = blk + pos;                                                              \
+                    line_kind                = kLineFace;                                                              \
+                    cur_toks                 = RAPIDOBJ_FAST_POPCNT64(tok_starts & tail_mask);                         \
+                    cur_neg                  = (mn_mask & tail_mask) != 0;                                             \
+                    break;                                                                                             \
+                }                                                                                                      \
+                p         = blk + pos;                                                                                 \
+                exit_simd = true;                                                                                      \
+                break;                                                                                                 \
+            } else if (ch == '#') {                                                                                    \
+                if (nl_mask != 0) {                                                                                    \
+                    const unsigned nl_pos = RAPIDOBJ_FAST_CTZ64(nl_mask);                                              \
+                    ++line_count;                                                                                      \
+                    nl_mask &= (nl_mask - 1ULL);                                                                       \
+                    pos = nl_pos + 1;                                                                                  \
+                    continue;                                                                                          \
+                }                                                                                                      \
+                line_start = blk + pos;                                                                                \
+                line_kind  = kLineComment;                                                                             \
+                break;                                                                                                 \
+            } else if (ch == '\n') {                                                                                   \
+                ++line_count;                                                                                          \
+                nl_mask &= (nl_mask - 1ULL);                                                                           \
+                ++pos;                                                                                                 \
+                continue;                                                                                              \
+            } else if (ch == '\r' && blk[pos + 1] == '\n') {                                                           \
+                ++line_count;                                                                                          \
+                nl_mask &= (nl_mask - 1ULL);                                                                           \
+                pos += 2;                                                                                              \
+                continue;                                                                                              \
+            } else {                                                                                                   \
+                p         = blk + pos;                                                                                 \
+                exit_simd = true;                                                                                      \
+                break;                                                                                                 \
+            }                                                                                                          \
+        }                                                                                                              \
+        if (exit_simd) {                                                                                               \
+            break;                                                                                                     \
+        }                                                                                                              \
+        if (recenter) {                                                                                                \
+            continue;                                                                                                  \
+        }                                                                                                              \
+        blk += 64;                                                                                                     \
+    }                                                                                                                  \
+    if (!exit_simd) {                                                                                                  \
+        p = (line_kind != kLineNone) ? line_start : blk;                                                               \
+    }                                                                                                                  \
+    out_line_count     = line_count;                                                                                   \
+    out_pos_count      = pos_count;                                                                                    \
+    out_vt_count       = vt_count;                                                                                     \
+    out_vn_count       = vn_count;                                                                                     \
+    out_face_count     = face_count;                                                                                   \
+    out_mesh_idx_count = mesh_idx_count;                                                                               \
+    out_has_colors     = has_colors;                                                                                   \
+    out_has_neg        = has_neg;                                                                                      \
+    return p;
+
+#if defined(RAPIDOBJ_X86_64)
+RAPIDOBJ_TARGET_AVX512BW inline const char* ScanDirectPass1BlocksAVX512(
     const char* p,
     const char* end,
     size_t&     out_line_count,
@@ -8512,256 +9003,102 @@ inline const char* ScanDirectPass1BlocksAVX2(
     bool&       out_has_neg,
     bool&       out_has_error) noexcept
 {
-    constexpr uint8_t kLineNone    = 0;
-    constexpr uint8_t kLinePos     = 1;
-    constexpr uint8_t kLineVt      = 2;
-    constexpr uint8_t kLineVn      = 3;
-    constexpr uint8_t kLineFace    = 4;
-    constexpr uint8_t kLineComment = 5;
+    const __m512i v_nl     = _mm512_set1_epi8('\n');
+    const __m512i v_mn     = _mm512_set1_epi8('-');
+    const __m512i v_ws_lut = _mm512_broadcast_i32x4(
+        _mm_setr_epi8(0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x0A, 0, 0, 0x0D, 0, 0));
+    RAPIDOBJ_SCAN_PASS1_64B_BODY(
+        const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(blk));
+        nl_mask         = static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(v, v_nl));
+        ws_mask         = static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(v, _mm512_shuffle_epi8(v_ws_lut, v)));
+        mn_mask         = static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(v, v_mn));
+    )
+}
 
+RAPIDOBJ_TARGET_AVX2 inline const char* ScanDirectPass1BlocksAVX2(
+    const char* p,
+    const char* end,
+    size_t&     out_line_count,
+    size_t&     out_pos_count,
+    size_t&     out_vt_count,
+    size_t&     out_vn_count,
+    size_t&     out_face_count,
+    size_t&     out_mesh_idx_count,
+    bool&       out_has_colors,
+    bool&       out_has_neg,
+    bool&       out_has_error) noexcept
+{
     const __m256i v_nl     = _mm256_set1_epi8('\n');
     const __m256i v_mn     = _mm256_set1_epi8('-');
     const __m256i v_ws_lut = _mm256_setr_epi8(
         0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x0A, 0, 0, 0x0D, 0, 0,
         0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x0A, 0, 0, 0x0D, 0, 0);
-
-    size_t line_count     = out_line_count;
-    size_t pos_count      = out_pos_count;
-    size_t vt_count       = out_vt_count;
-    size_t vn_count       = out_vn_count;
-    size_t face_count     = out_face_count;
-    size_t mesh_idx_count = out_mesh_idx_count;
-    bool   has_colors     = out_has_colors;
-    bool   has_neg        = out_has_neg;
-
-    const char* blk         = p;
-    const char* line_start  = p;
-    uint64_t    prev_was_ws = 1ULL;
-    uint8_t     line_kind   = kLineNone;
-    size_t      cur_toks    = 0;
-    bool        cur_neg     = false;
-    bool        exit_simd   = false;
-
-    while (blk + 64 <= end) {
+    RAPIDOBJ_SCAN_PASS1_64B_BODY(
         const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk));
         const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 32));
-
-        uint64_t nl_mask =
+        nl_mask =
             static_cast<uint64_t>(static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, v_nl)))) |
             (static_cast<uint64_t>(static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, v_nl)))) << 32);
-
-        const uint64_t ws_mask =
-            static_cast<uint64_t>(
-                static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, _mm256_shuffle_epi8(v_ws_lut, v0))))) |
-            (static_cast<uint64_t>(
-                 static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, _mm256_shuffle_epi8(v_ws_lut, v1)))))
+        ws_mask =
+            static_cast<uint64_t>(static_cast<uint32_t>(
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, _mm256_shuffle_epi8(v_ws_lut, v0))))) |
+            (static_cast<uint64_t>(static_cast<uint32_t>(
+                 _mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, _mm256_shuffle_epi8(v_ws_lut, v1)))))
              << 32);
-
-        const uint64_t mn_mask =
+        mn_mask =
             static_cast<uint64_t>(static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, v_mn)))) |
             (static_cast<uint64_t>(static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, v_mn)))) << 32);
-
-        const uint64_t tok_starts = (~ws_mask) & ((ws_mask << 1) | prev_was_ws);
-        prev_was_ws               = ws_mask >> 63;
-
-        unsigned pos = 0;
-
-        if (line_kind != kLineNone) {
-            if (nl_mask == 0) {
-                if (RAPIDOBJ_UNLIKELY(static_cast<size_t>((blk + 64) - line_start) > kMaxLineLength)) {
-                    out_has_error = true;
-                    return end;
-                }
-                if (line_kind == kLineFace) {
-                    cur_toks += PopCount64(tok_starts);
-                    cur_neg |= (mn_mask != 0);
-                } else if (line_kind == kLinePos && !has_colors) {
-                    cur_toks += PopCount64(tok_starts);
-                }
-                blk += 64;
-                continue;
-            }
-
-            const unsigned nl_pos    = CountTrailingZeros64(nl_mask);
-            const uint64_t head_mask = (nl_pos == 0) ? 0ULL : ((1ULL << nl_pos) - 1ULL);
-            if (RAPIDOBJ_UNLIKELY(static_cast<size_t>((blk + nl_pos) - line_start) > kMaxLineLength)) {
-                out_has_error = true;
-                return end;
-            }
-            if (line_kind == kLineFace) {
-                cur_toks += PopCount64(tok_starts & head_mask);
-                cur_neg |= ((mn_mask & head_mask) != 0);
-                if (RAPIDOBJ_UNLIKELY(cur_toks < kMinVerticesInFace || cur_toks > kMaxVerticesInFace)) {
-                    out_has_error = true;
-                    return end;
-                }
-                mesh_idx_count += cur_toks;
-                ++face_count;
-                has_neg |= cur_neg;
-            } else if (line_kind == kLinePos) {
-                if (RAPIDOBJ_LIKELY(!has_colors)) {
-                    cur_toks += PopCount64(tok_starts & head_mask);
-                    if (RAPIDOBJ_UNLIKELY(cur_toks > 3)) {
-                        has_colors = true;
-                    }
-                }
-                ++pos_count;
-            } else if (line_kind == kLineVt) {
-                ++vt_count;
-            } else if (line_kind == kLineVn) {
-                ++vn_count;
-            }
-            ++line_count;
-            nl_mask &= (nl_mask - 1ULL);
-            pos       = nl_pos + 1;
-            line_kind = kLineNone;
-        }
-
-        bool recenter = false;
-        while (pos < 64) {
-            if (pos >= 62) {
-                if (blk + pos + 64 <= end) {
-                    blk += pos;
-                    prev_was_ws = 1ULL;
-                    recenter    = true;
-                } else {
-                    p         = blk + pos;
-                    exit_simd = true;
-                }
-                break;
-            }
-
-            const char ch = blk[pos];
-            if (ch == 'v') {
-                const char ch1 = blk[pos + 1];
-                if (ch1 == ' ' || ch1 == '\t') {
-                    const unsigned payload_pos = pos + 2;
-                    if (nl_mask != 0) {
-                        const unsigned nl_pos = CountTrailingZeros64(nl_mask);
-                        if (RAPIDOBJ_LIKELY(!has_colors)) {
-                            const uint64_t seg_mask = ((1ULL << nl_pos) - 1ULL) & ((~0ULL) << payload_pos);
-                            if (RAPIDOBJ_UNLIKELY(PopCount64(tok_starts & seg_mask) > 3)) {
-                                has_colors = true;
-                            }
-                        }
-                        ++pos_count;
-                        ++line_count;
-                        nl_mask &= (nl_mask - 1ULL);
-                        pos = nl_pos + 1;
-                        continue;
-                    }
-                    line_start = blk + pos;
-                    line_kind  = kLinePos;
-                    cur_toks   = has_colors ? size_t(0) : PopCount64(tok_starts & ((~0ULL) << payload_pos));
-                    break;
-                } else if (ch1 == 't' && (blk[pos + 2] == ' ' || blk[pos + 2] == '\t')) {
-                    if (nl_mask != 0) {
-                        const unsigned nl_pos = CountTrailingZeros64(nl_mask);
-                        ++vt_count;
-                        ++line_count;
-                        nl_mask &= (nl_mask - 1ULL);
-                        pos = nl_pos + 1;
-                        continue;
-                    }
-                    line_start = blk + pos;
-                    line_kind  = kLineVt;
-                    break;
-                } else if (ch1 == 'n' && (blk[pos + 2] == ' ' || blk[pos + 2] == '\t')) {
-                    if (nl_mask != 0) {
-                        const unsigned nl_pos = CountTrailingZeros64(nl_mask);
-                        ++vn_count;
-                        ++line_count;
-                        nl_mask &= (nl_mask - 1ULL);
-                        pos = nl_pos + 1;
-                        continue;
-                    }
-                    line_start = blk + pos;
-                    line_kind  = kLineVn;
-                    break;
-                } else {
-                    out_has_error = true;
-                    return end;
-                }
-            } else if (ch == 'f') {
-                if (blk[pos + 1] == ' ' || blk[pos + 1] == '\t') {
-                    const unsigned payload_pos = pos + 2;
-                    if (nl_mask != 0) {
-                        const unsigned nl_pos   = CountTrailingZeros64(nl_mask);
-                        const uint64_t seg_mask = ((1ULL << nl_pos) - 1ULL) & ((~0ULL) << payload_pos);
-                        const size_t   cnt      = PopCount64(tok_starts & seg_mask);
-                        if (RAPIDOBJ_UNLIKELY(cnt < kMinVerticesInFace || cnt > kMaxVerticesInFace)) {
-                            out_has_error = true;
-                            return end;
-                        }
-                        mesh_idx_count += cnt;
-                        ++face_count;
-                        has_neg |= ((mn_mask & seg_mask) != 0);
-                        ++line_count;
-                        nl_mask &= (nl_mask - 1ULL);
-                        pos = nl_pos + 1;
-                        continue;
-                    }
-                    const uint64_t tail_mask = (~0ULL) << payload_pos;
-                    line_start               = blk + pos;
-                    line_kind                = kLineFace;
-                    cur_toks                 = PopCount64(tok_starts & tail_mask);
-                    cur_neg                  = (mn_mask & tail_mask) != 0;
-                    break;
-                }
-                p         = blk + pos;
-                exit_simd = true;
-                break;
-            } else if (ch == '#') {
-                if (nl_mask != 0) {
-                    const unsigned nl_pos = CountTrailingZeros64(nl_mask);
-                    ++line_count;
-                    nl_mask &= (nl_mask - 1ULL);
-                    pos = nl_pos + 1;
-                    continue;
-                }
-                line_start = blk + pos;
-                line_kind  = kLineComment;
-                break;
-            } else if (ch == '\n') {
-                ++line_count;
-                nl_mask &= (nl_mask - 1ULL);
-                ++pos;
-                continue;
-            } else if (ch == '\r' && blk[pos + 1] == '\n') {
-                ++line_count;
-                nl_mask &= (nl_mask - 1ULL);
-                pos += 2;
-                continue;
-            } else {
-                p         = blk + pos;
-                exit_simd = true;
-                break;
-            }
-        }
-
-        if (exit_simd) {
-            break;
-        }
-        if (recenter) {
-            continue;
-        }
-        blk += 64;
-    }
-
-    if (!exit_simd) {
-        p = (line_kind != kLineNone) ? line_start : blk;
-    }
-
-    out_line_count     = line_count;
-    out_pos_count      = pos_count;
-    out_vt_count       = vt_count;
-    out_vn_count       = vn_count;
-    out_face_count     = face_count;
-    out_mesh_idx_count = mesh_idx_count;
-    out_has_colors     = has_colors;
-    out_has_neg        = has_neg;
-    return p;
+    )
 }
+#elif defined(RAPIDOBJ_HAS_NEON)
+RAPIDOBJ_NOINLINE inline const char* ScanDirectPass1BlocksNEON(
+    const char* p,
+    const char* end,
+    size_t&     out_line_count,
+    size_t&     out_pos_count,
+    size_t&     out_vt_count,
+    size_t&     out_vn_count,
+    size_t&     out_face_count,
+    size_t&     out_mesh_idx_count,
+    bool&       out_has_colors,
+    bool&       out_has_neg,
+    bool&       out_has_error) noexcept
+{
+    const uint8x16_t         v_nl        = vdupq_n_u8(static_cast<uint8_t>('\n'));
+    const uint8x16_t         v_mn        = vdupq_n_u8(static_cast<uint8_t>('-'));
+    const uint8x16_t         v_0f        = vdupq_n_u8(0x0Fu);
+    static constexpr uint8_t kWsLut[16]  = { 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x0A, 0, 0, 0x0D, 0, 0 };
+    static constexpr uint8_t kBitMsk[16] = { 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+                                             0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80 };
+    const uint8x16_t         v_lut       = vld1q_u8(kWsLut);
+    const uint8x16_t         v_bmsk      = vld1q_u8(kBitMsk);
+    auto pack4 = [&](uint8x16_t c0, uint8x16_t c1, uint8x16_t c2, uint8x16_t c3) noexcept -> uint64_t {
+        uint8x16_t s0 = vpaddq_u8(vandq_u8(c0, v_bmsk), vandq_u8(c1, v_bmsk));
+        uint8x16_t s1 = vpaddq_u8(vandq_u8(c2, v_bmsk), vandq_u8(c3, v_bmsk));
+        uint8x16_t s  = vpaddq_u8(s0, s1);
+        s             = vpaddq_u8(s, s);
+        return vgetq_lane_u64(vreinterpretq_u64_u8(s), 0);
+    };
+    RAPIDOBJ_SCAN_PASS1_64B_BODY(
+        const uint8_t*   bp = reinterpret_cast<const uint8_t*>(blk);
+        const uint8x16_t v0 = vld1q_u8(bp);
+        const uint8x16_t v1 = vld1q_u8(bp + 16);
+        const uint8x16_t v2 = vld1q_u8(bp + 32);
+        const uint8x16_t v3 = vld1q_u8(bp + 48);
+        nl_mask             = pack4(vceqq_u8(v0, v_nl), vceqq_u8(v1, v_nl), vceqq_u8(v2, v_nl), vceqq_u8(v3, v_nl));
+        ws_mask             = pack4(
+            vceqq_u8(v0, vqtbl1q_u8(v_lut, vandq_u8(v0, v_0f))),
+            vceqq_u8(v1, vqtbl1q_u8(v_lut, vandq_u8(v1, v_0f))),
+            vceqq_u8(v2, vqtbl1q_u8(v_lut, vandq_u8(v2, v_0f))),
+            vceqq_u8(v3, vqtbl1q_u8(v_lut, vandq_u8(v3, v_0f))));
+        mn_mask = pack4(vceqq_u8(v0, v_mn), vceqq_u8(v1, v_mn), vceqq_u8(v2, v_mn), vceqq_u8(v3, v_mn));
+    )
+}
+#endif
+
+#undef RAPIDOBJ_SCAN_PASS1_64B_BODY
+#undef RAPIDOBJ_FAST_CTZ64
+#undef RAPIDOBJ_FAST_POPCNT64
 #endif
 
 inline void ScanDirectChunkPass1Range(const char* p, const char* end, DirectChunkInfo* chunk, SharedContext* context)
@@ -8779,10 +9116,51 @@ inline void ScanDirectChunkPass1Range(const char* p, const char* end, DirectChun
     bool   has_neg         = false;
 
     while (p < end) {
-#if defined(__AVX2__)
+#if defined(RAPIDOBJ_X86_64)
+        if (p + 64 <= end && (*p == 'v' || *p == 'f' || *p == '#' || *p == '\n' || *p == '\r')) {
+            const int simd_lvl = GetCpuSimdLevel();
+            if (simd_lvl >= 1) {
+                bool simd_err = false;
+                if (simd_lvl >= 2) {
+                    p = ScanDirectPass1BlocksAVX512(
+                        p,
+                        end,
+                        line_count,
+                        pos_count,
+                        vt_count,
+                        vn_count,
+                        face_count,
+                        mesh_idx_count,
+                        has_colors,
+                        has_neg,
+                        simd_err);
+                } else {
+                    p = ScanDirectPass1BlocksAVX2(
+                        p,
+                        end,
+                        line_count,
+                        pos_count,
+                        vt_count,
+                        vn_count,
+                        face_count,
+                        mesh_idx_count,
+                        has_colors,
+                        has_neg,
+                        simd_err);
+                }
+                if (RAPIDOBJ_UNLIKELY(simd_err)) {
+                    chunk->has_error = true;
+                    return;
+                }
+                if (p >= end) {
+                    break;
+                }
+            }
+        }
+#elif defined(RAPIDOBJ_HAS_NEON)
         if (p + 64 <= end && (*p == 'v' || *p == 'f' || *p == '#' || *p == '\n' || *p == '\r')) {
             bool simd_err = false;
-            p             = ScanDirectPass1BlocksAVX2(
+            p             = ScanDirectPass1BlocksNEON(
                 p,
                 end,
                 line_count,
@@ -10210,11 +10588,17 @@ inline bool TryParseBufferTwoPass(
         global_has_colors |= ch.has_colors;
     }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+    // Apple Silicon unified memory + SLC hardware streaming detector prefers direct WB stores over staged stnp.
+    (void)total_mesh_idx;
+    use_nt_stores = false;
+#else
     const size_t total_out_bytes =
         total_pos * (global_has_colors ? size_t(24) : size_t(12)) + total_vt * size_t(8) + total_vn * size_t(12) +
         total_mesh_idx * sizeof(Index) +
         total_faces * (sizeof(uint8_t) + sizeof(uint32_t) + (context->material.library ? sizeof(int32_t) : size_t(0)));
     use_nt_stores = (total_out_bytes >= 32_MiB);
+#endif
 
     // Material resolution
     auto parsed_materials = ParseMaterialsResult{};
@@ -10744,18 +11128,59 @@ inline auto CalculatePolygonArea(float* x, float* y, size_t size) noexcept
     return std::abs(area) * 0.5f;
 }
 
-inline bool IsAllTrianglesFast(const uint8_t* data, size_t size) noexcept
+#if defined(RAPIDOBJ_X86_64)
+RAPIDOBJ_TARGET_AVX512BW inline bool IsAllTrianglesFastAVX512(const uint8_t* data, size_t size) noexcept
 {
-    size_t i = 0;
-#if defined(__AVX2__)
+    size_t        i  = 0;
+    const __m512i v3 = _mm512_set1_epi8(3);
+    for (; i + 64 <= size; i += 64) {
+        const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(data + i));
+        if (static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(v, v3)) != ~uint64_t(0)) {
+            return false;
+        }
+    }
+    for (; i < size; ++i) {
+        if (data[i] != 3) {
+            return false;
+        }
+    }
+    return true;
+}
+
+RAPIDOBJ_TARGET_AVX2 inline bool IsAllTrianglesFastAVX2(const uint8_t* data, size_t size) noexcept
+{
+    size_t        i  = 0;
     const __m256i v3 = _mm256_set1_epi8(3);
     for (; i + 32 <= size; i += 32) {
-        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
         if (static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v3))) != 0xFFFFFFFFu) {
             return false;
         }
     }
-#elif defined(RAPIDOBJ_HAS_SSE2)
+    for (; i < size; ++i) {
+        if (data[i] != 3) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
+inline bool IsAllTrianglesFast(const uint8_t* data, size_t size) noexcept
+{
+#if defined(RAPIDOBJ_X86_64)
+    if (size >= 32) {
+        const int lvl = GetCpuSimdLevel();
+        if (lvl >= 2) {
+            return IsAllTrianglesFastAVX512(data, size);
+        }
+        if (lvl >= 1) {
+            return IsAllTrianglesFastAVX2(data, size);
+        }
+    }
+#endif
+    size_t i = 0;
+#if defined(RAPIDOBJ_HAS_SSE2)
     const __m128i v3 = _mm_set1_epi8(3);
     for (; i + 16 <= size; i += 16) {
         __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
@@ -10763,8 +11188,18 @@ inline bool IsAllTrianglesFast(const uint8_t* data, size_t size) noexcept
             return false;
         }
     }
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#elif defined(RAPIDOBJ_HAS_NEON)
     const uint8x16_t v3 = vdupq_n_u8(3);
+    for (; i + 64 <= size; i += 64) {
+        const uint8x16_t c0 = vceqq_u8(vld1q_u8(data + i), v3);
+        const uint8x16_t c1 = vceqq_u8(vld1q_u8(data + i + 16), v3);
+        const uint8x16_t c2 = vceqq_u8(vld1q_u8(data + i + 32), v3);
+        const uint8x16_t c3 = vceqq_u8(vld1q_u8(data + i + 48), v3);
+        const uint8x16_t ca = vandq_u8(vandq_u8(c0, c1), vandq_u8(c2, c3));
+        if (vminvq_u8(ca) != 0xFF) {
+            return false;
+        }
+    }
     for (; i + 16 <= size; i += 16) {
         uint8x16_t cmp = vceqq_u8(vld1q_u8(data + i), v3);
         if (vminvq_u8(cmp) != 0xFF) {

@@ -47,6 +47,7 @@ BEGIN_DISABLE_WARNINGS
 #define TINYOBJLOADER_IMPLEMENTATION
 #include "tiny_obj_loader.h"
 
+#include <cstdint>
 #include "cxxopts.hpp"
 
 END_DISABLE_WARNINGS
