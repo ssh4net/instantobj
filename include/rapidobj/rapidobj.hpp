@@ -4871,71 +4871,133 @@ inline const char* SkipSpacesSentinel(const char* p) noexcept
     return p;
 }
 
+#if FASTFLOAT_IS_BIG_ENDIAN == 0
+inline uint32_t ParseEightDigitsFromZeroBased(uint64_t val) noexcept
+{
+    constexpr uint64_t mask = 0x000000FF000000FFULL;
+    constexpr uint64_t mul1 = 0x000F424000000064ULL; // 100 + (1000000ULL << 32)
+    constexpr uint64_t mul2 = 0x0000271000000001ULL; // 1 + (10000ULL << 32)
+    val                     = (val * 10) + (val >> 8);
+    val                     = (((val & mask) * mul1) + (((val >> 16) & mask) * mul2)) >> 32;
+    return static_cast<uint32_t>(val);
+}
+#endif
+
+RAPIDOBJ_NOINLINE inline const char* ParseFloatFallbackCold(const char* orig, const char* end, float& out, bool& ok) noexcept
+{
+    auto [ptr, rc] = fast_float::from_chars(orig, end, out);
+    ok             = (rc == std::errc());
+    return ptr;
+}
+
+inline uint64_t NonDigitMask64(const char* p) noexcept
+{
+#if defined(RAPIDOBJ_HAS_AVX512BW)
+    const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(p));
+    return static_cast<uint64_t>(
+        _mm512_cmpgt_epu8_mask(_mm512_sub_epi8(v, _mm512_set1_epi8('0')), _mm512_set1_epi8(9)));
+#elif defined(RAPIDOBJ_HAS_AVX2)
+    const __m256i v_off = _mm256_set1_epi8(static_cast<char>(0xB0));
+    const __m256i v_lim = _mm256_set1_epi8(static_cast<char>(0x89));
+    const __m256i v0    = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+    const __m256i v1    = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32));
+    const uint32_t m0 =
+        static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_sub_epi8(v0, v_off), v_lim)));
+    const uint32_t m1 =
+        static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_sub_epi8(v1, v_off), v_lim)));
+    return static_cast<uint64_t>(m0) | (static_cast<uint64_t>(m1) << 32);
+#elif defined(RAPIDOBJ_HAS_SSE2)
+    const __m128i v_off = _mm_set1_epi8(static_cast<char>(0xB0));
+    const __m128i v_lim = _mm_set1_epi8(static_cast<char>(0x89));
+    const __m128i v0    = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    const __m128i v1    = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
+    const __m128i v2    = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32));
+    const __m128i v3    = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 48));
+    const uint64_t m0 =
+        static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_sub_epi8(v0, v_off), v_lim)));
+    const uint64_t m1 =
+        static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_sub_epi8(v1, v_off), v_lim)));
+    const uint64_t m2 =
+        static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_sub_epi8(v2, v_off), v_lim)));
+    const uint64_t m3 =
+        static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_sub_epi8(v3, v_off), v_lim)));
+    return m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+#elif defined(RAPIDOBJ_HAS_NEON)
+    const uint8x16_t         v_0         = vdupq_n_u8(static_cast<uint8_t>('0'));
+    const uint8x16_t         v_9         = vdupq_n_u8(9u);
+    static constexpr uint8_t kBitMsk[16] = { 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+                                             0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80 };
+    const uint8x16_t         v_bmsk      = vld1q_u8(kBitMsk);
+    const uint8_t*           bp          = reinterpret_cast<const uint8_t*>(p);
+    const uint8x16_t         c0          = vcgtq_u8(vsubq_u8(vld1q_u8(bp), v_0), v_9);
+    const uint8x16_t         c1          = vcgtq_u8(vsubq_u8(vld1q_u8(bp + 16), v_0), v_9);
+    const uint8x16_t         c2          = vcgtq_u8(vsubq_u8(vld1q_u8(bp + 32), v_0), v_9);
+    const uint8x16_t         c3          = vcgtq_u8(vsubq_u8(vld1q_u8(bp + 48), v_0), v_9);
+    uint8x16_t               s0          = vpaddq_u8(vandq_u8(c0, v_bmsk), vandq_u8(c1, v_bmsk));
+    uint8x16_t               s1          = vpaddq_u8(vandq_u8(c2, v_bmsk), vandq_u8(c3, v_bmsk));
+    uint8x16_t               s           = vpaddq_u8(s0, s1);
+    s                                    = vpaddq_u8(s, s);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(s), 0);
+#else
+    uint64_t m = 0;
+    for (unsigned i = 0; i < 64; ++i) {
+        if (static_cast<unsigned>(static_cast<unsigned char>(p[i])) - '0' > 9u) {
+            m |= (1ULL << i);
+        }
+    }
+    return m;
+#endif
+}
+
 inline const char* ParseFastInt(const char* p, const char* end, int& out, bool& ok) noexcept
 {
     if (RAPIDOBJ_UNLIKELY(p >= end)) {
         ok = false;
         return p;
     }
-    bool neg = (*p == '-');
+    const bool neg = (*p == '-');
     p += neg;
     if (RAPIDOBJ_UNLIKELY(p >= end)) {
-        ok = false;
-        return p;
-    }
-    unsigned d0 = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
-    if (RAPIDOBJ_UNLIKELY(d0 > 9)) {
         ok = false;
         return p;
     }
 
     uint64_t val = 0;
 #if FASTFLOAT_IS_BIG_ENDIAN == 0
-    if (p + 8 <= end) {
+    if (RAPIDOBJ_LIKELY(p + 8 <= end)) {
         uint64_t w = 0;
         std::memcpy(&w, p, 8);
-        if ((((w & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL) |
-             (((w + 0x0606060606060606ULL) & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL)) == 0) {
-            val = fast_float::parse_eight_digits_unrolled(w);
-            p += 8;
-        } else {
-            uint32_t w4 = static_cast<uint32_t>(w);
-            if ((((w4 & 0xF0F0F0F0u) ^ 0x30303030u) |
-                 (((w4 + 0x06060606u) & 0xF0F0F0F0u) ^ 0x30303030u)) == 0) {
-                w4 -= 0x30303030u;
-                w4  = ((w4 * 2561u) >> 8) & 0x00FF00FFu;
-                val = (w4 * 6553601u) >> 16;
-                p += 4;
-            } else {
-                val = d0;
-                ++p;
+        const uint64_t d       = w - 0x3030303030303030ULL;
+        const uint64_t not_dig = (d | (w + 0x4646464646464646ULL)) & 0x8080808080808080ULL;
+        if (RAPIDOBJ_LIKELY(not_dig != 0)) {
+            const unsigned n = CountTrailingZeros64(not_dig) >> 3;
+            if (RAPIDOBJ_UNLIKELY(n == 0)) {
+                ok = false;
+                return p;
             }
+            val = ParseEightDigitsFromZeroBased(d << ((8u - n) * 8u));
+            p += n;
+            out = neg ? static_cast<int>(-static_cast<int64_t>(val)) : static_cast<int>(val);
+            ok  = true;
+            return p;
         }
-    } else if (p + 4 <= end) {
-        uint32_t w4 = 0;
-        std::memcpy(&w4, p, 4);
-        if ((((w4 & 0xF0F0F0F0u) ^ 0x30303030u) |
-             (((w4 + 0x06060606u) & 0xF0F0F0F0u) ^ 0x30303030u)) == 0) {
-            w4 -= 0x30303030u;
-            w4  = ((w4 * 2561u) >> 8) & 0x00FF00FFu;
-            val = (w4 * 6553601u) >> 16;
-            p += 4;
-        } else {
-            val = d0;
-            ++p;
+        val = ParseEightDigitsFromZeroBased(d);
+        p += 8;
+    } else
+#endif
+    {
+        unsigned d0 = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
+        if (RAPIDOBJ_UNLIKELY(d0 > 9u)) {
+            ok = false;
+            return p;
         }
-    } else {
         val = d0;
         ++p;
     }
-#else
-    val = d0;
-    ++p;
-#endif
 
     while (p < end) {
         unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
-        if (d > 9) {
+        if (d > 9u) {
             break;
         }
         val = val * 10 + d;
@@ -5138,27 +5200,28 @@ inline uint32_t ParsePosIndexSentinel(const char*& p) noexcept
 #if FASTFLOAT_IS_BIG_ENDIAN == 0
     uint64_t w = 0;
     std::memcpy(&w, p, 8);
-    const uint64_t not_dig = ((w & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL) |
-                             (((w + 0x0606060606060606ULL) & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL);
+    const uint64_t d       = w - 0x3030303030303030ULL;
+    const uint64_t not_dig = (d | (w + 0x4646464646464646ULL)) & 0x8080808080808080ULL;
     if (RAPIDOBJ_LIKELY(not_dig != 0)) {
         const unsigned n = CountTrailingZeros64(not_dig) >> 3;
         if (RAPIDOBJ_UNLIKELY(n == 0)) {
             return 0xFFFFFFFFu;
         }
-        const unsigned shift  = (8u - n) * 8u;
-        const uint64_t padded = (w << shift) | (0x3030303030303030ULL >> (64u - shift));
-        const uint32_t val    = fast_float::parse_eight_digits_unrolled(padded);
+        const uint32_t val = ParseEightDigitsFromZeroBased(d << ((8u - n) * 8u));
         p += n;
         return val - 1u;
     }
-    uint64_t val = fast_float::parse_eight_digits_unrolled(w);
+    uint64_t val = ParseEightDigitsFromZeroBased(d);
+    if (RAPIDOBJ_UNLIKELY(val == 0)) {
+        return 0xFFFFFFFFu;
+    }
     p += 8;
     while (true) {
-        unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
-        if (RAPIDOBJ_LIKELY(d > 9u)) {
+        unsigned dig = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
+        if (RAPIDOBJ_LIKELY(dig > 9u)) {
             break;
         }
-        val = val * 10 + d;
+        val = val * 10 + dig;
         if (RAPIDOBJ_UNLIKELY(val > 2147483647ULL)) {
             return 0xFFFFFFFFu;
         }
@@ -5173,11 +5236,11 @@ inline uint32_t ParsePosIndexSentinel(const char*& p) noexcept
     uint64_t val = d0;
     ++p;
     while (true) {
-        unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
-        if (d > 9u) {
+        unsigned dig = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
+        if (dig > 9u) {
             break;
         }
-        val = val * 10 + d;
+        val = val * 10 + dig;
         if (RAPIDOBJ_UNLIKELY(val > 2147483647ULL)) {
             return 0xFFFFFFFFu;
         }
@@ -5203,20 +5266,18 @@ inline const char* ParseFastFloatSentinel(const char* p, const char* end, float&
     const bool  neg  = (*p == '-');
     p += neg;
 
-    unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
-    if (RAPIDOBJ_LIKELY(d <= 9u)) {
-        uint64_t mantissa = d;
+    unsigned d0 = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
+    if (RAPIDOBJ_LIKELY(d0 <= 9u)) {
+        uint64_t mantissa = d0;
         ++p;
-        if (RAPIDOBJ_UNLIKELY(*p != '.')) {
+        if (*p != '.') {
             while (true) {
                 unsigned c = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
                 if (c > 9u) {
                     break;
                 }
                 if (RAPIDOBJ_UNLIKELY(mantissa > 99999999999999999ULL)) {
-                    auto [ptr, rc] = fast_float::from_chars(orig, end, out);
-                    ok             = (rc == std::errc());
-                    return ptr;
+                    return ParseFloatFallbackCold(orig, end, out, ok);
                 }
                 mantissa = mantissa * 10 + c;
                 ++p;
@@ -5230,38 +5291,33 @@ inline const char* ParseFastFloatSentinel(const char* p, const char* end, float&
             if (RAPIDOBJ_LIKELY(mantissa <= 9999999999ULL)) {
                 uint64_t w = 0;
                 std::memcpy(&w, p, 8);
-                uint64_t not_dig = ((w & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL) |
-                                   (((w + 0x0606060606060606ULL) & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL);
+                uint64_t zd      = w - 0x3030303030303030ULL;
+                uint64_t not_dig = (zd | (w + 0x4646464646464646ULL)) & 0x8080808080808080ULL;
                 if (RAPIDOBJ_LIKELY(not_dig != 0)) {
                     unsigned n = CountTrailingZeros64(not_dig) >> 3;
                     if (RAPIDOBJ_LIKELY(n > 0)) {
-                        unsigned shift  = (8u - n) * 8u;
-                        uint64_t padded = (w << shift) | (0x3030303030303030ULL >> (64u - shift));
-                        mantissa        = mantissa * kPow10u64[n] + fast_float::parse_eight_digits_unrolled(padded);
-                        frac_digits     = n;
+                        mantissa    = mantissa * kPow10u64[n] + ParseEightDigitsFromZeroBased(zd << ((8u - n) * 8u));
+                        frac_digits = n;
                         p += n;
                     }
                 } else {
-                    mantissa    = mantissa * 100000000ULL + fast_float::parse_eight_digits_unrolled(w);
+                    mantissa    = mantissa * 100000000ULL + ParseEightDigitsFromZeroBased(zd);
                     frac_digits = 8;
                     p += 8;
                     if (mantissa <= 9999999999ULL) {
                         std::memcpy(&w, p, 8);
-                        not_dig = ((w & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL) |
-                                  (((w + 0x0606060606060606ULL) & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL);
+                        zd      = w - 0x3030303030303030ULL;
+                        not_dig = (zd | (w + 0x4646464646464646ULL)) & 0x8080808080808080ULL;
                         if (not_dig != 0) {
                             unsigned n = CountTrailingZeros64(not_dig) >> 3;
                             if (n > 0) {
-                                unsigned shift  = (8u - n) * 8u;
-                                uint64_t padded = (w << shift) | (0x3030303030303030ULL >> (64u - shift));
-                                mantissa = mantissa * kPow10u64[n] + fast_float::parse_eight_digits_unrolled(padded);
+                                mantissa =
+                                    mantissa * kPow10u64[n] + ParseEightDigitsFromZeroBased(zd << ((8u - n) * 8u));
                                 frac_digits += n;
                                 p += n;
                             }
                         } else {
-                            auto [ptr, rc] = fast_float::from_chars(orig, end, out);
-                            ok             = (rc == std::errc());
-                            return ptr;
+                            return ParseFloatFallbackCold(orig, end, out, ok);
                         }
                     }
                 }
@@ -5273,9 +5329,7 @@ inline const char* ParseFastFloatSentinel(const char* p, const char* end, float&
                     break;
                 }
                 if (RAPIDOBJ_UNLIKELY(mantissa > 99999999999999999ULL)) {
-                    auto [ptr, rc] = fast_float::from_chars(orig, end, out);
-                    ok             = (rc == std::errc());
-                    return ptr;
+                    return ParseFloatFallbackCold(orig, end, out, ok);
                 }
                 mantissa = mantissa * 10 + c;
                 ++frac_digits;
@@ -5308,14 +5362,10 @@ inline const char* ParseFastFloatSentinel(const char* p, const char* end, float&
                     exp += eneg ? -eval : eval;
                     p = ep;
                 } else {
-                    auto [ptr, rc] = fast_float::from_chars(orig, end, out);
-                    ok             = (rc == std::errc());
-                    return ptr;
+                    return ParseFloatFallbackCold(orig, end, out, ok);
                 }
             } else {
-                auto [ptr, rc] = fast_float::from_chars(orig, end, out);
-                ok             = (rc == std::errc());
-                return ptr;
+                return ParseFloatFallbackCold(orig, end, out, ok);
             }
         }
 
@@ -5341,9 +5391,7 @@ inline const char* ParseFastFloatSentinel(const char* p, const char* end, float&
         }
     }
 
-    auto [ptr, rc] = fast_float::from_chars(orig, end, out);
-    ok             = (rc == std::errc());
-    return ptr;
+    return ParseFloatFallbackCold(orig, end, out, ok);
 }
 
 inline const char*
@@ -9679,6 +9727,262 @@ inline const char* ParsePositiveFaceSentinel(
     return p;
 }
 
+// Format-predicted ILP-parallel positive triangle fast path (requires >= 128 readable bytes at p and '\n' before end).
+// fmt_hint: 1 = v/vt/vn, 2 = v/vt, 3 = v//vn, 4 = v. Returns pointer past '\n' on hit, nullptr to fall back.
+inline const char* TryParseTriangleFastSentinel(
+    const char*  p,
+    unsigned int max_pos,
+    unsigned int max_vt,
+    unsigned int max_vn,
+    uint8_t      fmt_hint,
+    Index*       out) noexcept
+{
+#if FASTFLOAT_IS_BIG_ENDIAN == 0
+    auto parse_n = [](const char* s, unsigned n) noexcept -> uint32_t {
+        uint64_t w = 0;
+        std::memcpy(&w, s, 8);
+        return ParseEightDigitsFromZeroBased((w - 0x3030303030303030ULL) << ((8u - n) * 8u)) - 1u;
+    };
+
+    switch (fmt_hint) {
+    case 2: { // v/vt (e.g. "p0/t0 p1/t1 p2/t2\r\n")
+        uint64_t m = NonDigitMask64(p);
+        if (RAPIDOBJ_LIKELY(m != 0)) {
+            const unsigned d0 = CountTrailingZeros64(m);
+            m &= m - 1ULL;
+            if (RAPIDOBJ_LIKELY(m != 0)) {
+                const unsigned d1 = CountTrailingZeros64(m);
+                m &= m - 1ULL;
+                if (RAPIDOBJ_LIKELY(m != 0)) {
+                    const unsigned d2 = CountTrailingZeros64(m);
+                    m &= m - 1ULL;
+                    if (RAPIDOBJ_LIKELY(m != 0)) {
+                        const unsigned d3 = CountTrailingZeros64(m);
+                        m &= m - 1ULL;
+                        if (RAPIDOBJ_LIKELY(m != 0)) {
+                            const unsigned d4 = CountTrailingZeros64(m);
+                            m &= m - 1ULL;
+                            if (RAPIDOBJ_LIKELY(m != 0)) {
+                                const unsigned d5 = CountTrailingZeros64(m);
+                                const unsigned l0 = d0;
+                                const unsigned l1 = d1 - d0 - 1u;
+                                const unsigned l2 = d2 - d1 - 1u;
+                                const unsigned l3 = d3 - d2 - 1u;
+                                const unsigned l4 = d4 - d3 - 1u;
+                                const unsigned l5 = d5 - d4 - 1u;
+                                const char*    eol = p + d5;
+                                if (*eol == '\r') {
+                                    ++eol;
+                                }
+                                if (RAPIDOBJ_LIKELY(
+                                        p[d0] == '/' && p[d1] == ' ' && p[d2] == '/' && p[d3] == ' ' && p[d4] == '/' &&
+                                        *eol == '\n' &&
+                                        (((l0 - 1u) | (l1 - 1u) | (l2 - 1u) | (l3 - 1u) | (l4 - 1u) | (l5 - 1u)) < 8u))) {
+                                    const uint32_t p0 = parse_n(p, l0);
+                                    const uint32_t t0 = parse_n(p + d0 + 1u, l1);
+                                    const uint32_t p1 = parse_n(p + d1 + 1u, l2);
+                                    const uint32_t t1 = parse_n(p + d2 + 1u, l3);
+                                    const uint32_t p2 = parse_n(p + d3 + 1u, l4);
+                                    const uint32_t t2 = parse_n(p + d4 + 1u, l5);
+                                    if (RAPIDOBJ_LIKELY(
+                                            ((p0 >= max_pos) | (p1 >= max_pos) | (p2 >= max_pos) |
+                                             (t0 >= max_vt)  | (t1 >= max_vt)  | (t2 >= max_vt)) == 0)) {
+                                        out[0] = { static_cast<int>(p0), static_cast<int>(t0), -1 };
+                                        out[1] = { static_cast<int>(p1), static_cast<int>(t1), -1 };
+                                        out[2] = { static_cast<int>(p2), static_cast<int>(t2), -1 };
+                                        return eol + 1;
+                                    }
+                                    return nullptr;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return nullptr;
+    }
+    case 1: { // v/vt/vn (e.g. "p0/t0/n0 p1/t1/n1 p2/t2/n2\n")
+        uint64_t m = NonDigitMask64(p);
+        if (RAPIDOBJ_LIKELY(m != 0)) {
+            const unsigned d0 = CountTrailingZeros64(m);
+            m &= m - 1ULL;
+            if (RAPIDOBJ_LIKELY(m != 0)) {
+                const unsigned d1 = CountTrailingZeros64(m);
+                m &= m - 1ULL;
+                if (RAPIDOBJ_LIKELY(m != 0)) {
+                    const unsigned d2 = CountTrailingZeros64(m);
+                    m &= m - 1ULL;
+                    if (RAPIDOBJ_LIKELY(m != 0)) {
+                        const unsigned d3 = CountTrailingZeros64(m);
+                        m &= m - 1ULL;
+                        if (RAPIDOBJ_LIKELY(m != 0)) {
+                            const unsigned d4 = CountTrailingZeros64(m);
+                            m &= m - 1ULL;
+                            if (RAPIDOBJ_LIKELY(m != 0)) {
+                                const unsigned d5 = CountTrailingZeros64(m);
+                                m &= m - 1ULL;
+                                const unsigned l0 = d0;
+                                const unsigned l1 = d1 - d0 - 1u;
+                                const unsigned l2 = d2 - d1 - 1u;
+                                const unsigned l3 = d3 - d2 - 1u;
+                                const unsigned l4 = d4 - d3 - 1u;
+                                const unsigned l5 = d5 - d4 - 1u;
+                                if (RAPIDOBJ_LIKELY(
+                                        p[d0] == '/' && p[d1] == '/' && p[d2] == ' ' && p[d3] == '/' && p[d4] == '/' &&
+                                        p[d5] == ' ' &&
+                                        (((l0 - 1u) | (l1 - 1u) | (l2 - 1u) | (l3 - 1u) | (l4 - 1u) | (l5 - 1u)) < 8u))) {
+                                    const uint32_t p0 = parse_n(p, l0);
+                                    const uint32_t t0 = parse_n(p + d0 + 1u, l1);
+                                    const uint32_t n0 = parse_n(p + d1 + 1u, l2);
+                                    const uint32_t p1 = parse_n(p + d2 + 1u, l3);
+                                    const uint32_t t1 = parse_n(p + d3 + 1u, l4);
+                                    const uint32_t n1 = parse_n(p + d4 + 1u, l5);
+
+                                    uint32_t    p2  = 0;
+                                    uint32_t    t2  = 0;
+                                    uint32_t    n2  = 0;
+                                    const char* eol = nullptr;
+                                    if (m != 0) {
+                                        const unsigned d6 = CountTrailingZeros64(m);
+                                        m &= m - 1ULL;
+                                        if (m != 0) {
+                                            const unsigned d7 = CountTrailingZeros64(m);
+                                            m &= m - 1ULL;
+                                            if (m != 0) {
+                                                const unsigned d8 = CountTrailingZeros64(m);
+                                                const unsigned l6 = d6 - d5 - 1u;
+                                                const unsigned l7 = d7 - d6 - 1u;
+                                                const unsigned l8 = d8 - d7 - 1u;
+                                                if (RAPIDOBJ_LIKELY(
+                                                        p[d6] == '/' && p[d7] == '/' &&
+                                                        (((l6 - 1u) | (l7 - 1u) | (l8 - 1u)) < 8u))) {
+                                                    p2  = parse_n(p + d5 + 1u, l6);
+                                                    t2  = parse_n(p + d6 + 1u, l7);
+                                                    n2  = parse_n(p + d7 + 1u, l8);
+                                                    eol = p + d8;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (eol == nullptr) {
+                                        const char* q = p + d5 + 1u;
+                                        p2            = ParsePosIndexSentinel(q);
+                                        if (RAPIDOBJ_UNLIKELY(*q != '/')) {
+                                            return nullptr;
+                                        }
+                                        ++q;
+                                        t2 = ParsePosIndexSentinel(q);
+                                        if (RAPIDOBJ_UNLIKELY(*q != '/')) {
+                                            return nullptr;
+                                        }
+                                        ++q;
+                                        n2  = ParsePosIndexSentinel(q);
+                                        eol = q;
+                                    }
+                                    if (*eol == '\r') {
+                                        ++eol;
+                                    }
+                                    if (RAPIDOBJ_LIKELY(
+                                            *eol == '\n' &&
+                                            ((p0 >= max_pos) | (p1 >= max_pos) | (p2 >= max_pos) |
+                                             (t0 >= max_vt)  | (t1 >= max_vt)  | (t2 >= max_vt)  |
+                                             (n0 >= max_vn)  | (n1 >= max_vn)  | (n2 >= max_vn)) == 0)) {
+                                        out[0] = { static_cast<int>(p0), static_cast<int>(t0), static_cast<int>(n0) };
+                                        out[1] = { static_cast<int>(p1), static_cast<int>(t1), static_cast<int>(n1) };
+                                        out[2] = { static_cast<int>(p2), static_cast<int>(t2), static_cast<int>(n2) };
+                                        return eol + 1;
+                                    }
+                                    return nullptr;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return nullptr;
+    }
+    case 3: { // v//vn (e.g. "p0//n0 p1//n1 p2//n2\n")
+        const char*    q  = p;
+        const uint32_t p0 = ParsePosIndexSentinel(q);
+        if (RAPIDOBJ_UNLIKELY(q[0] != '/' || q[1] != '/')) return nullptr;
+        q += 2;
+        const uint32_t n0 = ParsePosIndexSentinel(q);
+        if (RAPIDOBJ_UNLIKELY(*q != ' ')) return nullptr;
+        ++q;
+        const uint32_t p1 = ParsePosIndexSentinel(q);
+        if (RAPIDOBJ_UNLIKELY(q[0] != '/' || q[1] != '/')) return nullptr;
+        q += 2;
+        const uint32_t n1 = ParsePosIndexSentinel(q);
+        if (RAPIDOBJ_UNLIKELY(*q != ' ')) return nullptr;
+        ++q;
+        const uint32_t p2 = ParsePosIndexSentinel(q);
+        if (RAPIDOBJ_UNLIKELY(q[0] != '/' || q[1] != '/')) return nullptr;
+        q += 2;
+        const uint32_t n2 = ParsePosIndexSentinel(q);
+        if (*q == '\r') ++q;
+        if (RAPIDOBJ_UNLIKELY(*q != '\n')) return nullptr;
+        ++q;
+        if (RAPIDOBJ_LIKELY(
+                ((p0 >= max_pos) | (p1 >= max_pos) | (p2 >= max_pos) |
+                 (n0 >= max_vn)  | (n1 >= max_vn)  | (n2 >= max_vn)) == 0)) {
+            out[0] = { static_cast<int>(p0), -1, static_cast<int>(n0) };
+            out[1] = { static_cast<int>(p1), -1, static_cast<int>(n1) };
+            out[2] = { static_cast<int>(p2), -1, static_cast<int>(n2) };
+            return q;
+        }
+        return nullptr;
+    }
+    case 4: { // v (e.g. "p0 p1 p2\n")
+        uint64_t m = NonDigitMask64(p);
+        if (RAPIDOBJ_LIKELY(m != 0)) {
+            const unsigned d0 = CountTrailingZeros64(m);
+            m &= m - 1ULL;
+            if (RAPIDOBJ_LIKELY(m != 0)) {
+                const unsigned d1 = CountTrailingZeros64(m);
+                m &= m - 1ULL;
+                if (RAPIDOBJ_LIKELY(m != 0)) {
+                    const unsigned d2  = CountTrailingZeros64(m);
+                    const unsigned l0  = d0;
+                    const unsigned l1  = d1 - d0 - 1u;
+                    const unsigned l2  = d2 - d1 - 1u;
+                    const char*    eol = p + d2;
+                    if (*eol == '\r') {
+                        ++eol;
+                    }
+                    if (RAPIDOBJ_LIKELY(
+                            p[d0] == ' ' && p[d1] == ' ' && *eol == '\n' &&
+                            (((l0 - 1u) | (l1 - 1u) | (l2 - 1u)) < 8u))) {
+                        const uint32_t p0 = parse_n(p, l0);
+                        const uint32_t p1 = parse_n(p + d0 + 1u, l1);
+                        const uint32_t p2 = parse_n(p + d1 + 1u, l2);
+                        if (RAPIDOBJ_LIKELY(((p0 >= max_pos) | (p1 >= max_pos) | (p2 >= max_pos)) == 0)) {
+                            out[0] = { static_cast<int>(p0), -1, -1 };
+                            out[1] = { static_cast<int>(p1), -1, -1 };
+                            out[2] = { static_cast<int>(p2), -1, -1 };
+                            return eol + 1;
+                        }
+                        return nullptr;
+                    }
+                }
+            }
+        }
+        return nullptr;
+    }
+    default: return nullptr;
+    }
+#else
+    (void)p;
+    (void)max_pos;
+    (void)max_vt;
+    (void)max_vn;
+    (void)fmt_hint;
+    (void)out;
+    return nullptr;
+#endif
+}
+
 template <bool kUseNT>
 inline void ParseDirectChunkPass2Impl(
     const char*                           p,
@@ -9692,7 +9996,7 @@ inline void ParseDirectChunkPass2Impl(
     const std::vector<FillSrc<int32_t>>*  material_src,
     const std::vector<FillSrc<uint32_t>>* smoothing_src) noexcept
 {
-    const char* safe_end = (end > p + 64 && end[-1] == '\n') ? (end - 64) : p;
+    const char* safe_end = (end > p + 128 && end[-1] == '\n') ? (end - 128) : p;
 
     float* pos_dst = attributes->positions.data() + chunk->pos_off * 3;
     float* col_dst = global_has_colors ? (attributes->colors.data() + chunk->pos_off * 3) : nullptr;
@@ -9707,6 +10011,7 @@ inline void ParseDirectChunkPass2Impl(
     const unsigned int max_vt         = static_cast<unsigned int>(total_vt);
     const unsigned int max_vn         = static_cast<unsigned int>(total_vn);
     const bool         pos_only_faces = !chunk->has_negative_indices;
+    uint8_t            face_fmt_hint  = 0;
 
     size_t            seg = 0;
     DirectShapeCursor cur = chunk->cursors.empty() ? DirectShapeCursor{} : chunk->cursors[0];
@@ -10071,7 +10376,29 @@ inline void ParseDirectChunkPass2Impl(
                     idx_ptr = cur.mesh_idx;
                 }
                 if (RAPIDOBJ_LIKELY(pos_only_faces && in_sentinel)) {
+                    if (RAPIDOBJ_LIKELY(face_fmt_hint != 0)) {
+                        if (const char* next_p = TryParseTriangleFastSentinel(
+                                p + 2, max_pos, max_vt, max_vn, face_fmt_hint, idx_ptr)) {
+                            p = next_p;
+                            if constexpr (kUseNT) {
+                                st.idx.n += 3;
+                                st.face.Ensure(1);
+                                st.face.buf[st.face.n++] = 3;
+                            } else {
+                                cur.mesh_idx = idx_ptr + 3;
+                                *cur.faces++ = 3;
+                            }
+                            break;
+                        }
+                    }
+                    Index* const start_ptr = idx_ptr;
                     p = ParsePositiveFaceSentinel(p + 2, safe_end, end, max_pos, max_vt, max_vn, idx_ptr, cnt, ok);
+                    if (RAPIDOBJ_LIKELY(ok && cnt == 3)) {
+                        const bool has_t = (start_ptr[0].texcoord_index >= 0);
+                        const bool has_n = (start_ptr[0].normal_index >= 0);
+                        face_fmt_hint    = has_t ? (has_n ? uint8_t(1) : uint8_t(2))
+                                                 : (has_n ? uint8_t(3) : uint8_t(4));
+                    }
                 } else {
                     p = ParseDirectTupleListUntilEol(
                         p + 2,
@@ -10448,6 +10775,9 @@ inline bool TryParseBufferTwoPass(
             }
 #endif
             ScanDirectChunkPass1Range(data + chunks[idx].begin, data + chunks[idx].end, &chunks[idx], context);
+            if (evict_pages && mapped_for_evict != nullptr) {
+                mapped_for_evict->AdviseDontNeed(chunks[idx].begin, chunks[idx].end - chunks[idx].begin);
+            }
         }
     };
 
@@ -10922,10 +11252,11 @@ inline Result ParseFile(const std::filesystem::path& filepath, const MaterialLib
             }
         }
     } else {
-        // Medium & Huge files: zero-copy mmap + adaptive two-pass direct-to-Result
+        // Medium & Huge files: zero-copy mmap + adaptive two-pass direct-to-Result (1.00x output RAM).
+        // Under low RAM (file >= 25% available RAM), per-chunk page eviction keeps mapped RSS bounded in both passes.
         const size_t avail_ram   = QueryAvailableMemoryBytes();
         const bool   low_ram     = file_size >= (avail_ram / 4);
-        const bool   use_twopass = file_size < (avail_ram / 2);
+        const bool   use_twopass = (sizeof(void*) >= 8) || (file_size < 512_MiB);
 
         if (use_twopass) {
 #if defined(_WIN32)
@@ -11046,6 +11377,63 @@ inline Result ParseStream(std::istream& is, const MaterialLibrary& material_libr
         context->material.library = &material_library;
     } else {
         return Result{ Attributes{}, Shapes{}, Materials{}, Error{ rapidobj_errc::InternalError } };
+    }
+
+    // Fast path for seekable std::istream (std::ifstream, std::istringstream): read once and use two-pass engine
+    struct MemStreamBuf final : std::streambuf {
+        MemStreamBuf(char* ptr, size_t len) noexcept { setg(ptr, ptr, ptr + len); }
+    };
+
+    std::unique_ptr<char[]> stream_heap_buf;
+    char                    stream_stack_buf[64_KiB];
+    char*                   buffered_data = nullptr;
+    size_t                  buffered_size = 0;
+
+    if (is.good()) {
+        const auto cur_pos = is.tellg();
+        if (cur_pos != std::istream::pos_type(-1)) {
+            is.seekg(0, std::ios::end);
+            const auto end_pos = is.tellg();
+            is.seekg(cur_pos);
+            if (end_pos != std::istream::pos_type(-1) && end_pos >= cur_pos) {
+                const size_t remaining = static_cast<size_t>(end_pos - cur_pos);
+                if (remaining == 0) {
+                    return Result{};
+                }
+                const size_t avail_ram = QueryAvailableMemoryBytes();
+                const size_t max_buf   = std::min<size_t>(avail_ram / 4, 512_MiB);
+                if (remaining <= max_buf) {
+                    char* dst = nullptr;
+                    if (remaining <= sizeof(stream_stack_buf)) {
+                        dst = stream_stack_buf;
+                    } else {
+                        stream_heap_buf.reset(new char[remaining]);
+                        dst = stream_heap_buf.get();
+                    }
+                    is.read(dst, static_cast<std::streamsize>(remaining));
+                    if (!is.bad()) {
+                        const size_t got = static_cast<size_t>(is.gcount());
+                        Result       fast_result{};
+                        if (TryParseBufferTwoPass(dst, got, nullptr, false, context.get(), &fast_result)) {
+                            return fast_result;
+                        }
+                        // Fallback to exact 1-pass diagnostics using the already-read buffer (no rewind needed)
+                        context->material.library_name.clear();
+                        context->material.parse_result = {};
+                        buffered_data                  = dst;
+                        buffered_size                  = got;
+                    }
+                }
+            } else {
+                is.clear();
+            }
+        }
+    }
+
+    MemStreamBuf mem_buf(buffered_data, buffered_size);
+    std::istream mem_stream(&mem_buf);
+    if (buffered_data != nullptr) {
+        source = DataSource(&mem_stream);
     }
 
     context->thread.concurrency   = 1;
