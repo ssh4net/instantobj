@@ -170,6 +170,45 @@ struct MaterialLibrary final {
     std::optional<Load> m_policy{};
 };
 
+enum class BufferKind : uint8_t {
+    Positions,
+    Texcoords,
+    Normals,
+    Colors,
+    MeshIndices,
+    MeshFaceVertices,
+    MeshMaterialIds,
+    MeshSmoothingGroupIds,
+    LineIndices,
+    LineVertices,
+    PointIndices,
+};
+
+struct BufferAllocator final {
+    using AllocateFn   = void* (*)(size_t bytes, size_t alignment, BufferKind kind, void* user_data) noexcept;
+    using DeallocateFn = void (*)(void* ptr, size_t bytes, size_t alignment, BufferKind kind, void* user_data) noexcept;
+
+    AllocateFn   allocate{};
+    DeallocateFn deallocate{};
+    void*        user_data{};
+
+    explicit operator bool() const noexcept { return allocate != nullptr; }
+};
+
+struct ParseOptions final {
+    bool            skip_texcoords  = false;
+    bool            skip_normals    = false;
+    bool            skip_colors     = false;
+    bool            skip_smoothing  = false;
+    bool            skip_materials  = false;
+    bool            skip_lines      = false;
+    bool            skip_points     = false;
+    bool            flip_texcoord_v = false;
+    bool            triangulate     = false;
+    size_t          max_threads     = 0; // 0 = auto (hardware_concurrency)
+    BufferAllocator allocator       = {};
+};
+
 template <typename T>
 class Array final {
   public:
@@ -183,8 +222,19 @@ class Array final {
     using iterator        = pointer;
     using const_iterator  = const_pointer;
 
-    Array() noexcept {}
-    Array(size_type size) : m_state{ size ? std::unique_ptr<T[]>(new T[size]) : nullptr, size } {}
+    Array() noexcept = default;
+    Array(size_type size)
+        : m_state{ size ? new T[size] : nullptr, size, nullptr, nullptr, BufferKind::Positions, false }
+    {}
+
+    Array(
+        T*                            ptr,
+        size_type                     size,
+        BufferAllocator::DeallocateFn dealloc,
+        void*                         user_data,
+        BufferKind                    kind) noexcept
+        : m_state{ ptr, size, dealloc, user_data, kind, true }
+    {}
 
     template <typename Iter>
     Array(Iter begin, Iter end)
@@ -193,18 +243,23 @@ class Array final {
         static_assert(std::is_same_v<value_type, typename Iter::value_type>);
 
         const auto size = static_cast<size_type>(end - begin);
-        m_state.data.reset(new value_type[size]);
-        memcpy(&*begin, m_state.data.get(), size * sizeof(value_type));
-        m_state.size = size;
+        if (size > 0) {
+            m_state.data = new value_type[size];
+            std::memcpy(m_state.data, &*begin, size * sizeof(value_type));
+            m_state.size = size;
+        }
     }
+
+    ~Array() noexcept { Reset(); }
 
     Array(const Array&)            = delete;
     Array& operator=(const Array&) = delete;
 
-    Array(Array&& other) noexcept { m_state = std::exchange(other.m_state, {}); }
+    Array(Array&& other) noexcept : m_state(std::exchange(other.m_state, {})) {}
     Array& operator=(Array&& other) noexcept
     {
         if (this != &other) {
+            Reset();
             m_state = std::exchange(other.m_state, {});
         }
         return *this;
@@ -216,22 +271,44 @@ class Array final {
     constexpr const_reference front() const noexcept { return m_state.data[0]; }
     constexpr reference       back() noexcept { return m_state.data[m_state.size - 1]; }
     constexpr const_reference back() const noexcept { return m_state.data[m_state.size - 1]; }
-    constexpr pointer         data() noexcept { return m_state.data.get(); }
-    constexpr const_pointer   data() const noexcept { return m_state.data.get(); }
-    constexpr iterator        begin() noexcept { return m_state.data.get(); }
-    constexpr const_iterator  begin() const noexcept { return m_state.data.get(); }
-    constexpr const_iterator  cbegin() const noexcept { return m_state.data.get(); }
-    constexpr iterator        end() noexcept { return m_state.data.get() + m_state.size; }
-    constexpr const_iterator  end() const noexcept { return m_state.data.get() + m_state.size; }
-    constexpr const_iterator  cend() const noexcept { return m_state.data.get() + m_state.size; }
+    constexpr pointer         data() noexcept { return m_state.data; }
+    constexpr const_pointer   data() const noexcept { return m_state.data; }
+    constexpr iterator        begin() noexcept { return m_state.data; }
+    constexpr const_iterator  begin() const noexcept { return m_state.data; }
+    constexpr const_iterator  cbegin() const noexcept { return m_state.data; }
+    constexpr iterator        end() noexcept { return m_state.data + m_state.size; }
+    constexpr const_iterator  end() const noexcept { return m_state.data + m_state.size; }
+    constexpr const_iterator  cend() const noexcept { return m_state.data + m_state.size; }
     constexpr bool            empty() const noexcept { return m_state.size == 0; }
     constexpr size_type       size() const noexcept { return m_state.size; }
-    void                      swap(Array& other) noexcept { std::swap(m_state.state, other.m_state.state); }
+    constexpr bool            is_custom_allocated() const noexcept { return m_state.custom; }
+    void                      swap(Array& other) noexcept { std::swap(m_state, other.m_state); }
 
   private:
-    struct final {
-        std::unique_ptr<T[]> data;
-        size_type            size;
+    static constexpr size_t kCustomAlignment = alignof(T) > 16 ? alignof(T) : 16;
+
+    void Reset() noexcept
+    {
+        if (m_state.data != nullptr) {
+            if (m_state.custom) {
+                if (m_state.dealloc != nullptr) {
+                    m_state.dealloc(
+                        m_state.data, m_state.size * sizeof(T), kCustomAlignment, m_state.kind, m_state.user_data);
+                }
+            } else {
+                delete[] m_state.data;
+            }
+            m_state = {};
+        }
+    }
+
+    struct State final {
+        T*                            data{};
+        size_type                     size{};
+        BufferAllocator::DeallocateFn dealloc{};
+        void*                         user_data{};
+        BufferKind                    kind{ BufferKind::Positions };
+        bool                          custom{};
     } m_state{};
 
     static_assert(
@@ -388,7 +465,22 @@ inline Result ParseFile(
     const std::filesystem::path& obj_filepath,
     const MaterialLibrary&       mtl_library = MaterialLibrary::Default());
 
+inline Result ParseFile(
+    const std::filesystem::path& obj_filepath,
+    const MaterialLibrary&       mtl_library,
+    const ParseOptions&          options);
+
 inline Result ParseStream(std::istream& obj_stream, const MaterialLibrary& mtl_library = MaterialLibrary::Default());
+
+inline Result ParseStream(
+    std::istream&          obj_stream,
+    const MaterialLibrary& mtl_library,
+    const ParseOptions&    options);
+
+inline Result ParseBuffer(
+    std::string_view       obj_data,
+    const MaterialLibrary& mtl_library = MaterialLibrary::Default(),
+    const ParseOptions&    options     = ParseOptions{});
 
 inline bool Triangulate(Result& result);
 
@@ -4358,12 +4450,28 @@ inline void AdviseHugePages(void* ptr, size_t bytes) noexcept
 }
 
 template <typename T>
-inline Array<T> AllocateFastArray(size_t count)
+inline Array<T> AllocateFastArray(
+    size_t                 count,
+    BufferKind             kind      = BufferKind::Positions,
+    const BufferAllocator* allocator = nullptr,
+    bool*                  out_oom   = nullptr)
 {
-    Array<T> arr(count);
-    if (count > 0) {
-        AdviseHugePages(arr.data(), count * sizeof(T));
+    if (count == 0) {
+        return Array<T>{};
     }
+    if (allocator != nullptr && allocator->allocate != nullptr) {
+        constexpr size_t kAlign = alignof(T) > 16 ? alignof(T) : 16;
+        void*            mem    = allocator->allocate(count * sizeof(T), kAlign, kind, allocator->user_data);
+        if (RAPIDOBJ_UNLIKELY(mem == nullptr)) {
+            if (out_oom != nullptr) {
+                *out_oom = true;
+            }
+            return Array<T>{};
+        }
+        return Array<T>(static_cast<T*>(mem), count, allocator->deallocate, allocator->user_data, kind);
+    }
+    Array<T> arr(count);
+    AdviseHugePages(arr.data(), count * sizeof(T));
     return arr;
 }
 
@@ -8654,11 +8762,16 @@ inline void ParseFileSequential(sys::File* file, std::vector<Chunk>* chunks, std
     ProcessBlocks(source, 0, 0, num_blocks, stop_parsing_after_eol, chunk, context);
 }
 
-inline void ParseFileParallel(sys::File* file, std::vector<Chunk>* chunks, std::shared_ptr<SharedContext> context)
+inline void ParseFileParallel(
+    sys::File*                     file,
+    std::vector<Chunk>*            chunks,
+    std::shared_ptr<SharedContext> context,
+    size_t                         max_threads = 0)
 {
     auto source                = DataSource(file);
     auto num_blocks            = file->size() / kBlockSize + (file->size() % kBlockSize != 0);
-    auto num_threads           = std::thread::hardware_concurrency();
+    auto hw_threads            = GetHardwareConcurrency();
+    auto num_threads           = max_threads ? std::min<size_t>(hw_threads, max_threads) : hw_threads;
     auto num_blocks_per_thread = num_blocks / num_threads;
     auto num_remainder_blocks  = num_blocks - (num_blocks_per_thread * num_threads);
 
@@ -9505,7 +9618,9 @@ inline const char* ParseDirectTupleListUntilEol(
     OffsetFlags  permitted_flags,
     Index*&      dst_idx,
     size_t&      out_count,
-    bool&        out_ok) noexcept
+    bool&        out_ok,
+    bool         skip_vt = false,
+    bool         skip_vn = false) noexcept
 {
     size_t count = 0;
     Index* out   = dst_idx;
@@ -9567,19 +9682,24 @@ inline const char* ParseDirectTupleListUntilEol(
                     out_ok = false;
                     return p;
                 }
-                if (RAPIDOBJ_LIKELY(val > 0)) {
-                    --val;
-                } else if (val < 0) {
-                    val += base_vt;
-                } else {
+                if (!skip_vt) {
+                    if (RAPIDOBJ_LIKELY(val > 0)) {
+                        --val;
+                    } else if (val < 0) {
+                        val += base_vt;
+                    } else {
+                        out_ok = false;
+                        return p;
+                    }
+                    if (RAPIDOBJ_UNLIKELY(static_cast<unsigned int>(val) >= max_vt)) {
+                        out_ok = false;
+                        return p;
+                    }
+                    ti = val;
+                } else if (RAPIDOBJ_UNLIKELY(val == 0)) {
                     out_ok = false;
                     return p;
                 }
-                if (RAPIDOBJ_UNLIKELY(static_cast<unsigned int>(val) >= max_vt)) {
-                    out_ok = false;
-                    return p;
-                }
-                ti = val;
             }
             if (p < end && *p == '/') {
                 ++p;
@@ -9592,19 +9712,24 @@ inline const char* ParseDirectTupleListUntilEol(
                     out_ok = false;
                     return p;
                 }
-                if (RAPIDOBJ_LIKELY(val > 0)) {
-                    --val;
-                } else if (val < 0) {
-                    val += base_vn;
-                } else {
+                if (!skip_vn) {
+                    if (RAPIDOBJ_LIKELY(val > 0)) {
+                        --val;
+                    } else if (val < 0) {
+                        val += base_vn;
+                    } else {
+                        out_ok = false;
+                        return p;
+                    }
+                    if (RAPIDOBJ_UNLIKELY(static_cast<unsigned int>(val) >= max_vn)) {
+                        out_ok = false;
+                        return p;
+                    }
+                    ni = val;
+                } else if (RAPIDOBJ_UNLIKELY(val == 0)) {
                     out_ok = false;
                     return p;
                 }
-                if (RAPIDOBJ_UNLIKELY(static_cast<unsigned int>(val) >= max_vn)) {
-                    out_ok = false;
-                    return p;
-                }
-                ni = val;
             }
         }
 
@@ -9635,7 +9760,10 @@ inline const char* ParsePositiveFaceSentinel(
     unsigned int max_vn,
     Index*&      dst_idx,
     size_t&      out_count,
-    bool&        out_ok) noexcept
+    bool&        out_ok,
+    bool         skip_vt = false,
+    bool         skip_vn = false,
+    uint8_t*     out_fmt = nullptr) noexcept
 {
     size_t count = 0;
     Index* out   = dst_idx;
@@ -9657,9 +9785,9 @@ inline const char* ParsePositiveFaceSentinel(
             break;
         }
         if (RAPIDOBJ_UNLIKELY(p >= safe_end)) {
-            dst_idx = out;
+            dst_idx         = out;
             size_t tail_cnt = 0;
-            p = ParseDirectTupleListUntilEol(
+            p               = ParseDirectTupleListUntilEol(
                 p,
                 end,
                 0,
@@ -9671,7 +9799,9 @@ inline const char* ParsePositiveFaceSentinel(
                 static_cast<OffsetFlags>(ApplyOffset::All),
                 dst_idx,
                 tail_cnt,
-                out_ok);
+                out_ok,
+                skip_vt,
+                skip_vn);
             out_count = count + tail_cnt;
             return p;
         }
@@ -9682,27 +9812,41 @@ inline const char* ParsePositiveFaceSentinel(
             return p;
         }
 
-        int ti = -1;
-        int ni = -1;
+        int  ti    = -1;
+        int  ni    = -1;
+        bool has_t = false;
+        bool has_n = false;
 
         if (*p == '/') {
             ++p;
             if (*p != '/') {
+                has_t            = true;
                 const uint32_t v = ParsePosIndexSentinel(p);
-                if (RAPIDOBJ_UNLIKELY(v >= max_vt)) {
+                if (!skip_vt) {
+                    if (RAPIDOBJ_UNLIKELY(v >= max_vt)) {
+                        out_ok = false;
+                        return p;
+                    }
+                    ti = static_cast<int>(v);
+                } else if (RAPIDOBJ_UNLIKELY(v == 0xFFFFFFFFu)) {
                     out_ok = false;
                     return p;
                 }
-                ti = static_cast<int>(v);
             }
             if (*p == '/') {
                 ++p;
+                has_n            = true;
                 const uint32_t v = ParsePosIndexSentinel(p);
-                if (RAPIDOBJ_UNLIKELY(v >= max_vn)) {
+                if (!skip_vn) {
+                    if (RAPIDOBJ_UNLIKELY(v >= max_vn)) {
+                        out_ok = false;
+                        return p;
+                    }
+                    ni = static_cast<int>(v);
+                } else if (RAPIDOBJ_UNLIKELY(v == 0xFFFFFFFFu)) {
                     out_ok = false;
                     return p;
                 }
-                ni = static_cast<int>(v);
             }
         }
 
@@ -9712,6 +9856,10 @@ inline const char* ParsePositiveFaceSentinel(
         } else if (RAPIDOBJ_UNLIKELY(next_ch != '\n' && next_ch != '\r' && next_ch != '\t')) {
             out_ok = false;
             return p;
+        }
+
+        if (count == 0 && out_fmt != nullptr) {
+            *out_fmt = has_t ? (has_n ? uint8_t(1) : uint8_t(2)) : (has_n ? uint8_t(3) : uint8_t(4));
         }
 
         out->position_index = static_cast<int>(pi);
@@ -9729,14 +9877,21 @@ inline const char* ParsePositiveFaceSentinel(
 
 // Format-predicted ILP-parallel positive triangle fast path (requires >= 128 readable bytes at p and '\n' before end).
 // fmt_hint: 1 = v/vt/vn, 2 = v/vt, 3 = v//vn, 4 = v. Returns pointer past '\n' on hit, nullptr to fall back.
+template <bool kHasOptions = false>
 inline const char* TryParseTriangleFastSentinel(
     const char*  p,
     unsigned int max_pos,
     unsigned int max_vt,
     unsigned int max_vn,
     uint8_t      fmt_hint,
-    Index*       out) noexcept
+    Index*       out,
+    bool         skip_vt = false,
+    bool         skip_vn = false) noexcept
 {
+    if constexpr (!kHasOptions) {
+        (void)skip_vt;
+        (void)skip_vn;
+    }
 #if FASTFLOAT_IS_BIG_ENDIAN == 0
     auto parse_n = [](const char* s, unsigned n) noexcept -> uint32_t {
         uint64_t w = 0;
@@ -9763,13 +9918,13 @@ inline const char* TryParseTriangleFastSentinel(
                             const unsigned d4 = CountTrailingZeros64(m);
                             m &= m - 1ULL;
                             if (RAPIDOBJ_LIKELY(m != 0)) {
-                                const unsigned d5 = CountTrailingZeros64(m);
-                                const unsigned l0 = d0;
-                                const unsigned l1 = d1 - d0 - 1u;
-                                const unsigned l2 = d2 - d1 - 1u;
-                                const unsigned l3 = d3 - d2 - 1u;
-                                const unsigned l4 = d4 - d3 - 1u;
-                                const unsigned l5 = d5 - d4 - 1u;
+                                const unsigned d5  = CountTrailingZeros64(m);
+                                const unsigned l0  = d0;
+                                const unsigned l1  = d1 - d0 - 1u;
+                                const unsigned l2  = d2 - d1 - 1u;
+                                const unsigned l3  = d3 - d2 - 1u;
+                                const unsigned l4  = d4 - d3 - 1u;
+                                const unsigned l5  = d5 - d4 - 1u;
                                 const char*    eol = p + d5;
                                 if (*eol == '\r') {
                                     ++eol;
@@ -9779,10 +9934,25 @@ inline const char* TryParseTriangleFastSentinel(
                                         *eol == '\n' &&
                                         (((l0 - 1u) | (l1 - 1u) | (l2 - 1u) | (l3 - 1u) | (l4 - 1u) | (l5 - 1u)) < 8u))) {
                                     const uint32_t p0 = parse_n(p, l0);
-                                    const uint32_t t0 = parse_n(p + d0 + 1u, l1);
                                     const uint32_t p1 = parse_n(p + d1 + 1u, l2);
-                                    const uint32_t t1 = parse_n(p + d2 + 1u, l3);
                                     const uint32_t p2 = parse_n(p + d3 + 1u, l4);
+                                    if constexpr (kHasOptions) {
+                                        if (skip_vt) {
+                                            if (RAPIDOBJ_LIKELY(
+                                                    ((p0 >= max_pos) | (p1 >= max_pos) | (p2 >= max_pos)) == 0 &&
+                                                    !(l1 == 1u && p[d0 + 1u] == '0') &&
+                                                    !(l3 == 1u && p[d2 + 1u] == '0') &&
+                                                    !(l5 == 1u && p[d4 + 1u] == '0'))) {
+                                                out[0] = { static_cast<int>(p0), -1, -1 };
+                                                out[1] = { static_cast<int>(p1), -1, -1 };
+                                                out[2] = { static_cast<int>(p2), -1, -1 };
+                                                return eol + 1;
+                                            }
+                                            return nullptr;
+                                        }
+                                    }
+                                    const uint32_t t0 = parse_n(p + d0 + 1u, l1);
+                                    const uint32_t t1 = parse_n(p + d2 + 1u, l3);
                                     const uint32_t t2 = parse_n(p + d4 + 1u, l5);
                                     if (RAPIDOBJ_LIKELY(
                                             ((p0 >= max_pos) | (p1 >= max_pos) | (p2 >= max_pos) |
@@ -9833,11 +10003,31 @@ inline const char* TryParseTriangleFastSentinel(
                                         p[d5] == ' ' &&
                                         (((l0 - 1u) | (l1 - 1u) | (l2 - 1u) | (l3 - 1u) | (l4 - 1u) | (l5 - 1u)) < 8u))) {
                                     const uint32_t p0 = parse_n(p, l0);
-                                    const uint32_t t0 = parse_n(p + d0 + 1u, l1);
-                                    const uint32_t n0 = parse_n(p + d1 + 1u, l2);
                                     const uint32_t p1 = parse_n(p + d2 + 1u, l3);
-                                    const uint32_t t1 = parse_n(p + d3 + 1u, l4);
-                                    const uint32_t n1 = parse_n(p + d4 + 1u, l5);
+
+                                    uint32_t t0 = 0;
+                                    uint32_t t1 = 0;
+                                    uint32_t n0 = 0;
+                                    uint32_t n1 = 0;
+                                    if constexpr (kHasOptions) {
+                                        if (!skip_vt) {
+                                            t0 = parse_n(p + d0 + 1u, l1);
+                                            t1 = parse_n(p + d3 + 1u, l4);
+                                        } else if ((l1 == 1u && p[d0 + 1u] == '0') || (l4 == 1u && p[d3 + 1u] == '0')) {
+                                            return nullptr;
+                                        }
+                                        if (!skip_vn) {
+                                            n0 = parse_n(p + d1 + 1u, l2);
+                                            n1 = parse_n(p + d4 + 1u, l5);
+                                        } else if ((l2 == 1u && p[d1 + 1u] == '0') || (l5 == 1u && p[d4 + 1u] == '0')) {
+                                            return nullptr;
+                                        }
+                                    } else {
+                                        t0 = parse_n(p + d0 + 1u, l1);
+                                        n0 = parse_n(p + d1 + 1u, l2);
+                                        t1 = parse_n(p + d3 + 1u, l4);
+                                        n1 = parse_n(p + d4 + 1u, l5);
+                                    }
 
                                     uint32_t    p2  = 0;
                                     uint32_t    t2  = 0;
@@ -9857,9 +10047,22 @@ inline const char* TryParseTriangleFastSentinel(
                                                 if (RAPIDOBJ_LIKELY(
                                                         p[d6] == '/' && p[d7] == '/' &&
                                                         (((l6 - 1u) | (l7 - 1u) | (l8 - 1u)) < 8u))) {
-                                                    p2  = parse_n(p + d5 + 1u, l6);
-                                                    t2  = parse_n(p + d6 + 1u, l7);
-                                                    n2  = parse_n(p + d7 + 1u, l8);
+                                                    p2 = parse_n(p + d5 + 1u, l6);
+                                                    if constexpr (kHasOptions) {
+                                                        if (!skip_vt) {
+                                                            t2 = parse_n(p + d6 + 1u, l7);
+                                                        } else if (l7 == 1u && p[d6 + 1u] == '0') {
+                                                            return nullptr;
+                                                        }
+                                                        if (!skip_vn) {
+                                                            n2 = parse_n(p + d7 + 1u, l8);
+                                                        } else if (l8 == 1u && p[d7 + 1u] == '0') {
+                                                            return nullptr;
+                                                        }
+                                                    } else {
+                                                        t2 = parse_n(p + d6 + 1u, l7);
+                                                        n2 = parse_n(p + d7 + 1u, l8);
+                                                    }
                                                     eol = p + d8;
                                                 }
                                             }
@@ -9876,24 +10079,55 @@ inline const char* TryParseTriangleFastSentinel(
                                         if (RAPIDOBJ_UNLIKELY(*q != '/')) {
                                             return nullptr;
                                         }
+                                        if constexpr (kHasOptions) {
+                                            if (skip_vt && t2 == 0xFFFFFFFFu) {
+                                                return nullptr;
+                                            }
+                                        }
                                         ++q;
-                                        n2  = ParsePosIndexSentinel(q);
+                                        n2 = ParsePosIndexSentinel(q);
+                                        if constexpr (kHasOptions) {
+                                            if (skip_vn && n2 == 0xFFFFFFFFu) {
+                                                return nullptr;
+                                            }
+                                        }
                                         eol = q;
                                     }
                                     if (*eol == '\r') {
                                         ++eol;
                                     }
-                                    if (RAPIDOBJ_LIKELY(
-                                            *eol == '\n' &&
-                                            ((p0 >= max_pos) | (p1 >= max_pos) | (p2 >= max_pos) |
-                                             (t0 >= max_vt)  | (t1 >= max_vt)  | (t2 >= max_vt)  |
-                                             (n0 >= max_vn)  | (n1 >= max_vn)  | (n2 >= max_vn)) == 0)) {
-                                        out[0] = { static_cast<int>(p0), static_cast<int>(t0), static_cast<int>(n0) };
-                                        out[1] = { static_cast<int>(p1), static_cast<int>(t1), static_cast<int>(n1) };
-                                        out[2] = { static_cast<int>(p2), static_cast<int>(t2), static_cast<int>(n2) };
-                                        return eol + 1;
+                                    if constexpr (kHasOptions) {
+                                        const bool bad_pos = ((p0 >= max_pos) | (p1 >= max_pos) | (p2 >= max_pos)) != 0;
+                                        const bool bad_vt =
+                                            !skip_vt && (((t0 >= max_vt) | (t1 >= max_vt) | (t2 >= max_vt)) != 0);
+                                        const bool bad_vn =
+                                            !skip_vn && (((n0 >= max_vn) | (n1 >= max_vn) | (n2 >= max_vn)) != 0);
+                                        if (RAPIDOBJ_LIKELY(*eol == '\n' && !bad_pos && !bad_vt && !bad_vn)) {
+                                            out[0] = { static_cast<int>(p0),
+                                                       skip_vt ? -1 : static_cast<int>(t0),
+                                                       skip_vn ? -1 : static_cast<int>(n0) };
+                                            out[1] = { static_cast<int>(p1),
+                                                       skip_vt ? -1 : static_cast<int>(t1),
+                                                       skip_vn ? -1 : static_cast<int>(n1) };
+                                            out[2] = { static_cast<int>(p2),
+                                                       skip_vt ? -1 : static_cast<int>(t2),
+                                                       skip_vn ? -1 : static_cast<int>(n2) };
+                                            return eol + 1;
+                                        }
+                                        return nullptr;
+                                    } else {
+                                        if (RAPIDOBJ_LIKELY(
+                                                *eol == '\n' &&
+                                                ((p0 >= max_pos) | (p1 >= max_pos) | (p2 >= max_pos) |
+                                                 (t0 >= max_vt)  | (t1 >= max_vt)  | (t2 >= max_vt)  |
+                                                 (n0 >= max_vn)  | (n1 >= max_vn)  | (n2 >= max_vn)) == 0)) {
+                                            out[0] = { static_cast<int>(p0), static_cast<int>(t0), static_cast<int>(n0) };
+                                            out[1] = { static_cast<int>(p1), static_cast<int>(t1), static_cast<int>(n1) };
+                                            out[2] = { static_cast<int>(p2), static_cast<int>(t2), static_cast<int>(n2) };
+                                            return eol + 1;
+                                        }
+                                        return nullptr;
                                     }
-                                    return nullptr;
                                 }
                             }
                         }
@@ -9924,6 +10158,19 @@ inline const char* TryParseTriangleFastSentinel(
         if (*q == '\r') ++q;
         if (RAPIDOBJ_UNLIKELY(*q != '\n')) return nullptr;
         ++q;
+        if constexpr (kHasOptions) {
+            if (skip_vn) {
+                if (RAPIDOBJ_LIKELY(
+                        ((p0 >= max_pos) | (p1 >= max_pos) | (p2 >= max_pos)) == 0 &&
+                        n0 != 0xFFFFFFFFu && n1 != 0xFFFFFFFFu && n2 != 0xFFFFFFFFu)) {
+                    out[0] = { static_cast<int>(p0), -1, -1 };
+                    out[1] = { static_cast<int>(p1), -1, -1 };
+                    out[2] = { static_cast<int>(p2), -1, -1 };
+                    return q;
+                }
+                return nullptr;
+            }
+        }
         if (RAPIDOBJ_LIKELY(
                 ((p0 >= max_pos) | (p1 >= max_pos) | (p2 >= max_pos) |
                  (n0 >= max_vn)  | (n1 >= max_vn)  | (n2 >= max_vn)) == 0)) {
@@ -9979,11 +10226,13 @@ inline const char* TryParseTriangleFastSentinel(
     (void)max_vn;
     (void)fmt_hint;
     (void)out;
+    (void)skip_vt;
+    (void)skip_vn;
     return nullptr;
 #endif
 }
 
-template <bool kUseNT>
+template <bool kUseNT, bool kHasOptions = false>
 inline void ParseDirectChunkPass2Impl(
     const char*                           p,
     const char*                           end,
@@ -9994,14 +10243,18 @@ inline void ParseDirectChunkPass2Impl(
     size_t                                total_vn,
     bool                                  global_has_colors,
     const std::vector<FillSrc<int32_t>>*  material_src,
-    const std::vector<FillSrc<uint32_t>>* smoothing_src) noexcept
+    const std::vector<FillSrc<uint32_t>>* smoothing_src,
+    const ParseOptions&                   opts) noexcept
 {
+    if constexpr (!kHasOptions) {
+        (void)opts;
+    }
     const char* safe_end = (end > p + 128 && end[-1] == '\n') ? (end - 128) : p;
 
     float* pos_dst = attributes->positions.data() + chunk->pos_off * 3;
     float* col_dst = global_has_colors ? (attributes->colors.data() + chunk->pos_off * 3) : nullptr;
-    float* vt_dst  = attributes->texcoords.data() + chunk->vt_off * 2;
-    float* vn_dst  = attributes->normals.data() + chunk->vn_off * 3;
+    float* vt_dst  = attributes->texcoords.empty() ? nullptr : (attributes->texcoords.data() + chunk->vt_off * 2);
+    float* vn_dst  = attributes->normals.empty() ? nullptr : (attributes->normals.data() + chunk->vn_off * 3);
 
     int local_pos = static_cast<int>(chunk->pos_off);
     int local_vt  = static_cast<int>(chunk->vt_off);
@@ -10130,9 +10383,23 @@ inline void ParseDirectChunkPass2Impl(
                         p = SkipSpacesSentinel(p + 1);
                     }
                     p = (p < safe_end) ? ParseFastFloatSentinel(p, end, z, ok) : ParseFastFloat(p, end, z, ok);
-                    if (RAPIDOBJ_UNLIKELY(!ok || !consume_eol_sentinel(p))) {
+                    if (RAPIDOBJ_UNLIKELY(!ok)) {
                         chunk->has_error = true;
                         return;
+                    }
+                    if (RAPIDOBJ_UNLIKELY(!consume_eol_sentinel(p))) {
+                        if constexpr (kHasOptions) {
+                            if (opts.skip_colors) {
+                                const char* nl = FindNewlineFast(p, end);
+                                p              = nl ? (nl + 1) : end;
+                            } else {
+                                chunk->has_error = true;
+                                return;
+                            }
+                        } else {
+                            chunk->has_error = true;
+                            return;
+                        }
                     }
                     if constexpr (kUseNT) {
                         st.pos.Ensure(3);
@@ -10216,11 +10483,28 @@ inline void ParseDirectChunkPass2Impl(
                         col_dst[2] = b;
                         col_dst += 3;
                     } else {
-                        chunk->has_error = true;
-                        return;
+                        if constexpr (kHasOptions) {
+                            if (opts.skip_colors) {
+                                const char* nl = FindNewlineFast(p, end);
+                                p              = nl ? (nl + 1) : end;
+                            } else {
+                                chunk->has_error = true;
+                                return;
+                            }
+                        } else {
+                            chunk->has_error = true;
+                            return;
+                        }
                     }
                 }
             } else if (p + 2 < end && p[1] == 't' && (p[2] == ' ' || p[2] == '\t')) {
+                if constexpr (kHasOptions) {
+                    if (opts.skip_texcoords) {
+                        const char* nl = FindNewlineFast(p + 3, end);
+                        p              = nl ? (nl + 1) : end;
+                        break;
+                    }
+                }
                 p += 3;
                 bool  ok = false;
                 float u  = 0.0f;
@@ -10275,6 +10559,11 @@ inline void ParseDirectChunkPass2Impl(
                         }
                     }
                 }
+                if constexpr (kHasOptions) {
+                    if (opts.flip_texcoord_v) {
+                        v = 1.0f - v;
+                    }
+                }
                 if constexpr (kUseNT) {
                     st.vt.Ensure(2);
                     float* d = st.vt.buf + st.vt.n;
@@ -10288,6 +10577,13 @@ inline void ParseDirectChunkPass2Impl(
                 }
                 ++local_vt;
             } else if (p + 2 < end && p[1] == 'n' && (p[2] == ' ' || p[2] == '\t')) {
+                if constexpr (kHasOptions) {
+                    if (opts.skip_normals) {
+                        const char* nl = FindNewlineFast(p + 3, end);
+                        p              = nl ? (nl + 1) : end;
+                        break;
+                    }
+                }
                 p += 3;
                 bool  ok = false;
                 float x  = 0.0f;
@@ -10375,10 +10671,12 @@ inline void ParseDirectChunkPass2Impl(
                 } else {
                     idx_ptr = cur.mesh_idx;
                 }
+                const bool skip_vt = kHasOptions ? opts.skip_texcoords : false;
+                const bool skip_vn = kHasOptions ? opts.skip_normals : false;
                 if (RAPIDOBJ_LIKELY(pos_only_faces && in_sentinel)) {
                     if (RAPIDOBJ_LIKELY(face_fmt_hint != 0)) {
-                        if (const char* next_p = TryParseTriangleFastSentinel(
-                                p + 2, max_pos, max_vt, max_vn, face_fmt_hint, idx_ptr)) {
+                        if (const char* next_p = TryParseTriangleFastSentinel<kHasOptions>(
+                                p + 2, max_pos, max_vt, max_vn, face_fmt_hint, idx_ptr, skip_vt, skip_vn)) {
                             p = next_p;
                             if constexpr (kUseNT) {
                                 st.idx.n += 3;
@@ -10391,13 +10689,22 @@ inline void ParseDirectChunkPass2Impl(
                             break;
                         }
                     }
-                    Index* const start_ptr = idx_ptr;
-                    p = ParsePositiveFaceSentinel(p + 2, safe_end, end, max_pos, max_vt, max_vn, idx_ptr, cnt, ok);
-                    if (RAPIDOBJ_LIKELY(ok && cnt == 3)) {
-                        const bool has_t = (start_ptr[0].texcoord_index >= 0);
-                        const bool has_n = (start_ptr[0].normal_index >= 0);
-                        face_fmt_hint    = has_t ? (has_n ? uint8_t(1) : uint8_t(2))
-                                                 : (has_n ? uint8_t(3) : uint8_t(4));
+                    uint8_t parsed_fmt = 0;
+                    p                  = ParsePositiveFaceSentinel(
+                        p + 2,
+                        safe_end,
+                        end,
+                        max_pos,
+                        max_vt,
+                        max_vn,
+                        idx_ptr,
+                        cnt,
+                        ok,
+                        skip_vt,
+                        skip_vn,
+                        &parsed_fmt);
+                    if (RAPIDOBJ_LIKELY(ok && cnt == 3 && parsed_fmt != 0)) {
+                        face_fmt_hint = parsed_fmt;
                     }
                 } else {
                     p = ParseDirectTupleListUntilEol(
@@ -10412,7 +10719,9 @@ inline void ParseDirectChunkPass2Impl(
                         static_cast<OffsetFlags>(ApplyOffset::All),
                         idx_ptr,
                         cnt,
-                        ok);
+                        ok,
+                        skip_vt,
+                        skip_vn);
                 }
                 if (RAPIDOBJ_UNLIKELY(!ok)) {
                     chunk->has_error = true;
@@ -10452,6 +10761,13 @@ inline void ParseDirectChunkPass2Impl(
         }
         case 'l': {
             if (p + 1 < end && (p[1] == ' ' || p[1] == '\t')) {
+                if constexpr (kHasOptions) {
+                    if (opts.skip_lines) {
+                        const char* nl = FindNewlineFast(p + 2, end);
+                        p              = nl ? (nl + 1) : end;
+                        break;
+                    }
+                }
                 size_t cnt = 0;
                 bool   ok  = false;
                 p          = ParseDirectTupleListUntilEol(
@@ -10466,7 +10782,9 @@ inline void ParseDirectChunkPass2Impl(
                     static_cast<OffsetFlags>(ApplyOffset::Position | ApplyOffset::Texcoord),
                     cur.line_idx,
                     cnt,
-                    ok);
+                    ok,
+                    kHasOptions ? opts.skip_texcoords : false,
+                    false);
                 if (RAPIDOBJ_UNLIKELY(!ok)) {
                     chunk->has_error = true;
                     return;
@@ -10480,6 +10798,13 @@ inline void ParseDirectChunkPass2Impl(
         }
         case 'p': {
             if (p + 1 < end && (p[1] == ' ' || p[1] == '\t')) {
+                if constexpr (kHasOptions) {
+                    if (opts.skip_points) {
+                        const char* nl = FindNewlineFast(p + 2, end);
+                        p              = nl ? (nl + 1) : end;
+                        break;
+                    }
+                }
                 size_t cnt = 0;
                 bool   ok  = false;
                 p          = ParseDirectTupleListUntilEol(
@@ -10548,14 +10873,67 @@ inline void ParseDirectChunkPass2Range(
     bool                                  global_has_colors,
     const std::vector<FillSrc<int32_t>>*  material_src,
     const std::vector<FillSrc<uint32_t>>* smoothing_src,
-    bool                                  use_nt_stores = false) noexcept
+    bool                                  use_nt_stores = false,
+    const ParseOptions&                   opts          = ParseOptions{}) noexcept
 {
+    const bool has_pass2_opts = opts.skip_texcoords || opts.skip_normals || opts.skip_colors || opts.skip_lines ||
+                                opts.skip_points || opts.flip_texcoord_v;
     if (use_nt_stores) {
-        ParseDirectChunkPass2Impl<true>(
-            p, end, chunk, attributes, total_pos, total_vt, total_vn, global_has_colors, material_src, smoothing_src);
+        if (RAPIDOBJ_UNLIKELY(has_pass2_opts)) {
+            ParseDirectChunkPass2Impl<true, true>(
+                p,
+                end,
+                chunk,
+                attributes,
+                total_pos,
+                total_vt,
+                total_vn,
+                global_has_colors,
+                material_src,
+                smoothing_src,
+                opts);
+        } else {
+            ParseDirectChunkPass2Impl<true, false>(
+                p,
+                end,
+                chunk,
+                attributes,
+                total_pos,
+                total_vt,
+                total_vn,
+                global_has_colors,
+                material_src,
+                smoothing_src,
+                opts);
+        }
     } else {
-        ParseDirectChunkPass2Impl<false>(
-            p, end, chunk, attributes, total_pos, total_vt, total_vn, global_has_colors, material_src, smoothing_src);
+        if (RAPIDOBJ_UNLIKELY(has_pass2_opts)) {
+            ParseDirectChunkPass2Impl<false, true>(
+                p,
+                end,
+                chunk,
+                attributes,
+                total_pos,
+                total_vt,
+                total_vn,
+                global_has_colors,
+                material_src,
+                smoothing_src,
+                opts);
+        } else {
+            ParseDirectChunkPass2Impl<false, false>(
+                p,
+                end,
+                chunk,
+                attributes,
+                total_pos,
+                total_vt,
+                total_vn,
+                global_has_colors,
+                material_src,
+                smoothing_src,
+                opts);
+        }
     }
 }
 
@@ -10583,13 +10961,129 @@ inline void ParseDirectChunkPass2(
         smoothing_src);
 }
 
+inline bool Triangulate(Result& result, const BufferAllocator* allocator = nullptr, size_t max_threads = 0);
+
+template <typename T>
+inline bool RelocateArrayToAllocator(Array<T>& arr, BufferKind kind, const BufferAllocator* allocator)
+{
+    if (arr.empty() || arr.is_custom_allocated() || allocator == nullptr || allocator->allocate == nullptr) {
+        return true;
+    }
+    bool     oom = false;
+    Array<T> dst = AllocateFastArray<T>(arr.size(), kind, allocator, &oom);
+    if (oom) {
+        return false;
+    }
+    std::memcpy(dst.data(), arr.data(), arr.size() * sizeof(T));
+    arr = std::move(dst);
+    return true;
+}
+
+inline void ApplyPostOptionsLegacy(Result& result, const ParseOptions& options)
+{
+    if (result.error) {
+        return;
+    }
+    if (options.skip_texcoords) {
+        result.attributes.texcoords = Array<float>{};
+        for (auto& shape : result.shapes) {
+            for (auto& idx : shape.mesh.indices) {
+                idx.texcoord_index = -1;
+            }
+            for (auto& idx : shape.lines.indices) {
+                idx.texcoord_index = -1;
+            }
+        }
+    } else if (options.flip_texcoord_v) {
+        float* tc = result.attributes.texcoords.data();
+        for (size_t i = 1; i < result.attributes.texcoords.size(); i += 2) {
+            tc[i] = 1.0f - tc[i];
+        }
+    }
+    if (options.skip_normals) {
+        result.attributes.normals = Array<float>{};
+        for (auto& shape : result.shapes) {
+            for (auto& idx : shape.mesh.indices) {
+                idx.normal_index = -1;
+            }
+        }
+    }
+    if (options.skip_colors) {
+        result.attributes.colors = Array<float>{};
+    }
+    if (options.skip_smoothing) {
+        for (auto& shape : result.shapes) {
+            shape.mesh.smoothing_group_ids = Array<uint32_t>{};
+        }
+    }
+    if (options.skip_lines) {
+        for (auto& shape : result.shapes) {
+            shape.lines = Lines{};
+        }
+    }
+    if (options.skip_points) {
+        for (auto& shape : result.shapes) {
+            shape.points = Points{};
+        }
+    }
+    if (options.skip_lines || options.skip_points) {
+        result.shapes.erase(
+            std::remove_if(
+                result.shapes.begin(),
+                result.shapes.end(),
+                [](const Shape& s) noexcept {
+                    return s.mesh.indices.empty() && s.lines.indices.empty() && s.points.indices.empty();
+                }),
+            result.shapes.end());
+    }
+
+    const BufferAllocator* user_alloc = options.allocator ? &options.allocator : nullptr;
+
+    if (options.triangulate) {
+        if (!Triangulate(result, user_alloc, options.max_threads)) {
+            if (result.error.code == std::make_error_code(std::errc::not_enough_memory)) {
+                auto err = result.error;
+                result   = Result{ Attributes{}, Shapes{}, Materials{}, err };
+            }
+            return;
+        }
+    }
+
+    if (user_alloc != nullptr) {
+        bool ok = RelocateArrayToAllocator(result.attributes.positions, BufferKind::Positions, user_alloc) &&
+                  RelocateArrayToAllocator(result.attributes.texcoords, BufferKind::Texcoords, user_alloc) &&
+                  RelocateArrayToAllocator(result.attributes.normals, BufferKind::Normals, user_alloc) &&
+                  RelocateArrayToAllocator(result.attributes.colors, BufferKind::Colors, user_alloc);
+        for (auto& shape : result.shapes) {
+            if (!ok) {
+                break;
+            }
+            ok = RelocateArrayToAllocator(shape.mesh.indices, BufferKind::MeshIndices, user_alloc) &&
+                 RelocateArrayToAllocator(shape.mesh.num_face_vertices, BufferKind::MeshFaceVertices, user_alloc) &&
+                 RelocateArrayToAllocator(shape.mesh.material_ids, BufferKind::MeshMaterialIds, user_alloc) &&
+                 RelocateArrayToAllocator(
+                     shape.mesh.smoothing_group_ids, BufferKind::MeshSmoothingGroupIds, user_alloc) &&
+                 RelocateArrayToAllocator(shape.lines.indices, BufferKind::LineIndices, user_alloc) &&
+                 RelocateArrayToAllocator(shape.lines.num_line_vertices, BufferKind::LineVertices, user_alloc) &&
+                 RelocateArrayToAllocator(shape.points.indices, BufferKind::PointIndices, user_alloc);
+        }
+        if (!ok) {
+            result = Result{ Attributes{},
+                             Shapes{},
+                             Materials{},
+                             Error{ std::make_error_code(std::errc::not_enough_memory) } };
+        }
+    }
+}
+
 inline bool TryParseBufferTwoPass(
     const char*            data,
     size_t                 file_size,
     const sys::MappedFile* mapped_for_evict,
     bool                   evict_pages,
     SharedContext*         context,
-    Result*                out_result
+    Result*                out_result,
+    const ParseOptions&    options = ParseOptions{}
 #if defined(_WIN32)
     ,
     HANDLE win_mapping = nullptr
@@ -10601,7 +11095,8 @@ inline bool TryParseBufferTwoPass(
         return true;
     }
 
-    const size_t hw_threads = GetHardwareConcurrency();
+    const size_t hw_all     = GetHardwareConcurrency();
+    const size_t hw_threads = options.max_threads ? std::min<size_t>(hw_all, options.max_threads) : hw_all;
     const size_t num_threads =
         (file_size <= kSingleThreadCutoff)
             ? size_t(1)
@@ -10820,7 +11315,8 @@ inline bool TryParseBufferTwoPass(
                     global_has_colors,
                     mat_ptr,
                     sm_ptr,
-                    use_nt_stores);
+                    use_nt_stores,
+                    options);
                 UnmapViewOfFile(vp);
                 ch.win_view_base = nullptr;
                 continue;
@@ -10837,7 +11333,8 @@ inline bool TryParseBufferTwoPass(
                 global_has_colors,
                 mat_ptr,
                 sm_ptr,
-                use_nt_stores);
+                use_nt_stores,
+                options);
             if (evict_pages && mapped_for_evict != nullptr) {
                 mapped_for_evict->AdviseDontNeed(chunks[idx].begin, chunks[idx].end - chunks[idx].begin);
             }
@@ -10918,15 +11415,25 @@ inline bool TryParseBufferTwoPass(
         global_has_colors |= ch.has_colors;
     }
 
+    if (options.skip_texcoords) {
+        total_vt = 0;
+    }
+    if (options.skip_normals) {
+        total_vn = 0;
+    }
+    if (options.skip_colors) {
+        global_has_colors = false;
+    }
+
 #if defined(__APPLE__) && defined(__aarch64__)
     // Apple Silicon unified memory + SLC hardware streaming detector prefers direct WB stores over staged stnp.
-    (void)total_mesh_idx;
     use_nt_stores = false;
 #else
     const size_t total_out_bytes =
         total_pos * (global_has_colors ? size_t(24) : size_t(12)) + total_vt * size_t(8) + total_vn * size_t(12) +
         total_mesh_idx * sizeof(Index) +
-        total_faces * (sizeof(uint8_t) + sizeof(uint32_t) + (context->material.library ? sizeof(int32_t) : size_t(0)));
+        total_faces * (sizeof(uint8_t) + (options.skip_smoothing ? size_t(0) : sizeof(uint32_t)) +
+                       (context->material.library ? sizeof(int32_t) : size_t(0)));
     use_nt_stores = (total_out_bytes >= 32_MiB);
 #endif
 
@@ -10981,18 +11488,20 @@ inline bool TryParseBufferTwoPass(
         material_src.push_back({ -1, total_faces });
     }
 
-    smoothing_src.reserve(total_sm_recs + 2);
-    smoothing_src.push_back({ 0, 0 });
-    for (size_t i = 0; i < num_chunks; ++i) {
-        for (const SmoothingRecord& record : chunks[i].smoothing) {
-            const size_t g_off = record.face_buffer_start + chunks[i].face_off;
-            if (!smoothing_src.empty() && g_off == smoothing_src.back().offset) {
-                smoothing_src.pop_back();
+    if (!options.skip_smoothing) {
+        smoothing_src.reserve(total_sm_recs + 2);
+        smoothing_src.push_back({ 0, 0 });
+        for (size_t i = 0; i < num_chunks; ++i) {
+            for (const SmoothingRecord& record : chunks[i].smoothing) {
+                const size_t g_off = record.face_buffer_start + chunks[i].face_off;
+                if (!smoothing_src.empty() && g_off == smoothing_src.back().offset) {
+                    smoothing_src.pop_back();
+                }
+                smoothing_src.push_back({ record.group_id, g_off });
             }
-            smoothing_src.push_back({ record.group_id, g_off });
         }
+        smoothing_src.push_back({ 0, total_faces });
     }
-    smoothing_src.push_back({ 0, total_faces });
 
     // Coalesce shape records with local segment indices
     struct DirectShapeRec final {
@@ -11021,11 +11530,14 @@ inline bool TryParseBufferTwoPass(
         shape_records.push_back(std::move(sentinel));
     }
 
+    const BufferAllocator* user_alloc = options.allocator ? &options.allocator : nullptr;
+    bool                   alloc_oom  = false;
+
     // Allocate final Shapes and populate per-chunk direct write cursors
     shapes.reserve(shape_records.size());
     for (size_t i = 0; i + 1 < shape_records.size(); ++i) {
-        auto&       shape     = shape_records[i].rec;
-        const auto& next      = shape_records[i + 1].rec;
+        auto&        shape    = shape_records[i].rec;
+        const auto&  next     = shape_records[i + 1].rec;
         const size_t start_sg = shape_records[i].local_seg;
 
         ShapeInfo shape_info{};
@@ -11057,6 +11569,14 @@ inline bool TryParseBufferTwoPass(
             }
         }
 
+        if (options.skip_lines) {
+            shape_info.line.index_array_size   = 0;
+            shape_info.line.segment_array_size = 0;
+        }
+        if (options.skip_points) {
+            shape_info.point.index_array_size = 0;
+        }
+
         if (!shape_info.mesh.index_array_size && !shape_info.line.index_array_size &&
             !shape_info.point.index_array_size) {
             continue;
@@ -11065,26 +11585,42 @@ inline bool TryParseBufferTwoPass(
         const size_t num_indices       = shape_info.mesh.index_array_size;
         const size_t num_faces         = shape_info.mesh.faces_array_size;
         const size_t num_material_ids  = context->material.library ? num_faces : 0;
-        const size_t num_smoothing_ids = num_faces;
+        const size_t num_smoothing_ids = options.skip_smoothing ? size_t(0) : num_faces;
+
+        const bool             will_triangulate_shape = options.triangulate && (num_indices != num_faces * 3);
+        const BufferAllocator* mesh_alloc             = will_triangulate_shape ? nullptr : user_alloc;
 
         shapes.push_back(Shape{
             std::move(shape.name),
-            Mesh{ AllocateFastArray<Index>(num_indices),
-                  AllocateFastArray<uint8_t>(num_faces),
-                  AllocateFastArray<int32_t>(num_material_ids),
-                  AllocateFastArray<uint32_t>(num_smoothing_ids) },
-            Lines{ AllocateFastArray<Index>(shape_info.line.index_array_size),
-                   AllocateFastArray<int32_t>(shape_info.line.segment_array_size) },
-            Points{ AllocateFastArray<Index>(shape_info.point.index_array_size) } });
+            Mesh{ AllocateFastArray<Index>(num_indices, BufferKind::MeshIndices, mesh_alloc, &alloc_oom),
+                  AllocateFastArray<uint8_t>(num_faces, BufferKind::MeshFaceVertices, mesh_alloc, &alloc_oom),
+                  AllocateFastArray<int32_t>(num_material_ids, BufferKind::MeshMaterialIds, mesh_alloc, &alloc_oom),
+                  AllocateFastArray<uint32_t>(
+                      num_smoothing_ids, BufferKind::MeshSmoothingGroupIds, mesh_alloc, &alloc_oom) },
+            Lines{ AllocateFastArray<Index>(
+                       shape_info.line.index_array_size, BufferKind::LineIndices, user_alloc, &alloc_oom),
+                   AllocateFastArray<int32_t>(
+                       shape_info.line.segment_array_size, BufferKind::LineVertices, user_alloc, &alloc_oom) },
+            Points{ AllocateFastArray<Index>(
+                shape_info.point.index_array_size, BufferKind::PointIndices, user_alloc, &alloc_oom) } });
 
-        auto&    dst_shape   = shapes.back();
-        Index*   mesh_idx_p  = dst_shape.mesh.indices.data();
-        uint8_t* face_p      = dst_shape.mesh.num_face_vertices.data();
-        int32_t* mat_p       = dst_shape.mesh.material_ids.data();
-        uint32_t* sm_p       = dst_shape.mesh.smoothing_group_ids.data();
-        Index*   line_idx_p  = dst_shape.lines.indices.data();
-        int32_t* line_seg_p  = dst_shape.lines.num_line_vertices.data();
-        Index*   point_idx_p = dst_shape.points.indices.data();
+        if (RAPIDOBJ_UNLIKELY(alloc_oom)) {
+            abort_workers();
+            *out_result = Result{ Attributes{},
+                                  Shapes{},
+                                  Materials{},
+                                  Error{ std::make_error_code(std::errc::not_enough_memory) } };
+            return true;
+        }
+
+        auto&     dst_shape   = shapes.back();
+        Index*    mesh_idx_p  = dst_shape.mesh.indices.data();
+        uint8_t*  face_p      = dst_shape.mesh.num_face_vertices.data();
+        int32_t*  mat_p       = dst_shape.mesh.material_ids.data();
+        uint32_t* sm_p        = dst_shape.mesh.smoothing_group_ids.data();
+        Index*    line_idx_p  = dst_shape.lines.indices.data();
+        int32_t*  line_seg_p  = dst_shape.lines.num_line_vertices.data();
+        Index*    point_idx_p = dst_shape.points.indices.data();
 
         for (size_t j = shape.chunk_index; j <= next.chunk_index; ++j) {
             size_t mi_sz = chunks[j].mesh_idx_count;
@@ -11116,8 +11652,16 @@ inline bool TryParseBufferTwoPass(
                 pi_sz = next.points.index_buffer_start;
             }
 
-            const size_t seg_idx = (j == shape.chunk_index) ? start_sg : size_t(0);
-            DirectShapeCursor& c = chunks[j].cursors[seg_idx];
+            if (options.skip_lines) {
+                li_sz = 0;
+                ls_sz = 0;
+            }
+            if (options.skip_points) {
+                pi_sz = 0;
+            }
+
+            const size_t       seg_idx = (j == shape.chunk_index) ? start_sg : size_t(0);
+            DirectShapeCursor& c       = chunks[j].cursors[seg_idx];
             if (mi_sz > 0) {
                 c.mesh_idx = mesh_idx_p;
                 mesh_idx_p += mi_sz;
@@ -11125,14 +11669,16 @@ inline bool TryParseBufferTwoPass(
             if (mf_sz > 0) {
                 c.faces             = face_p;
                 c.mat_ids           = num_material_ids ? mat_p : nullptr;
-                c.smooth_ids        = sm_p;
+                c.smooth_ids        = num_smoothing_ids ? sm_p : nullptr;
                 c.face_count        = mf_sz;
                 c.global_face_start = chunks[j].face_off + mf_st;
                 face_p += mf_sz;
                 if (num_material_ids) {
                     mat_p += mf_sz;
                 }
-                sm_p += mf_sz;
+                if (num_smoothing_ids) {
+                    sm_p += mf_sz;
+                }
             }
             if (li_sz > 0) {
                 c.line_idx = line_idx_p;
@@ -11150,10 +11696,21 @@ inline bool TryParseBufferTwoPass(
     }
 
     // Allocate final Attributes ONCE at exact size
-    attributes = Attributes{ AllocateFastArray<float>(total_pos * 3),
-                             AllocateFastArray<float>(total_vt * 2),
-                             AllocateFastArray<float>(total_vn * 3),
-                             AllocateFastArray<float>(global_has_colors ? total_pos * 3 : 0) };
+    attributes = Attributes{
+        AllocateFastArray<float>(total_pos * 3, BufferKind::Positions, user_alloc, &alloc_oom),
+        AllocateFastArray<float>(total_vt * 2, BufferKind::Texcoords, user_alloc, &alloc_oom),
+        AllocateFastArray<float>(total_vn * 3, BufferKind::Normals, user_alloc, &alloc_oom),
+        AllocateFastArray<float>(global_has_colors ? total_pos * 3 : 0, BufferKind::Colors, user_alloc, &alloc_oom)
+    };
+
+    if (RAPIDOBJ_UNLIKELY(alloc_oom)) {
+        abort_workers();
+        *out_result = Result{ Attributes{},
+                              Shapes{},
+                              Materials{},
+                              Error{ std::make_error_code(std::errc::not_enough_memory) } };
+        return true;
+    }
 
     // Release workers into Pass 2
     if (!threads.empty()) {
@@ -11177,12 +11734,24 @@ inline bool TryParseBufferTwoPass(
         }
     }
 
-    *out_result =
-        Result{ std::move(attributes), std::move(shapes), std::move(parsed_materials.materials), Error{} };
+    *out_result = Result{ std::move(attributes), std::move(shapes), std::move(parsed_materials.materials), Error{} };
+
+    if (options.triangulate && total_mesh_idx != total_faces * 3) {
+        if (!Triangulate(*out_result, user_alloc, options.max_threads)) {
+            if (out_result->error.code == std::make_error_code(std::errc::not_enough_memory)) {
+                auto err    = out_result->error;
+                *out_result = Result{ Attributes{}, Shapes{}, Materials{}, err };
+            }
+        }
+    }
+
     return true;
 }
 
-inline Result ParseFile(const std::filesystem::path& filepath, const MaterialLibrary& material_library)
+inline Result ParseFile(
+    const std::filesystem::path& filepath,
+    const MaterialLibrary&       material_library,
+    const ParseOptions&          options = ParseOptions{})
 {
     if (filepath.empty()) {
         auto error = std::make_error_code(std::errc::invalid_argument);
@@ -11203,7 +11772,7 @@ inline Result ParseFile(const std::filesystem::path& filepath, const MaterialLib
 
     context->material.basepath = filepath.parent_path();
 
-    if (std::get_if<std::nullptr_t>(material_library_value) != nullptr) {
+    if (options.skip_materials || std::get_if<std::nullptr_t>(material_library_value) != nullptr) {
         context->material.library = nullptr;
     } else if (std::get_if<std::monostate>(material_library_value) != nullptr) {
         context->material.library = &default_material_library;
@@ -11229,24 +11798,29 @@ inline Result ParseFile(const std::filesystem::path& filepath, const MaterialLib
         if (file_size <= 64_KiB) {
             char stack_buf[64_KiB];
             if (sys::ReadWholeFile(file, stack_buf, file_size)) {
-                if (TryParseBufferTwoPass(stack_buf, file_size, nullptr, false, context.get(), &fast_result)) {
+                if (TryParseBufferTwoPass(stack_buf, file_size, nullptr, false, context.get(), &fast_result, options)) {
                     return fast_result;
                 }
             } else {
                 sys::MappedFile mapped(file);
-                if (mapped && TryParseBufferTwoPass(mapped.data(), mapped.size(), nullptr, false, context.get(), &fast_result)) {
+                if (mapped &&
+                    TryParseBufferTwoPass(
+                        mapped.data(), mapped.size(), nullptr, false, context.get(), &fast_result, options)) {
                     return fast_result;
                 }
             }
         } else {
             auto heap_buf = std::unique_ptr<char[]>(new char[file_size]);
             if (sys::ReadWholeFile(file, heap_buf.get(), file_size)) {
-                if (TryParseBufferTwoPass(heap_buf.get(), file_size, nullptr, false, context.get(), &fast_result)) {
+                if (TryParseBufferTwoPass(
+                        heap_buf.get(), file_size, nullptr, false, context.get(), &fast_result, options)) {
                     return fast_result;
                 }
             } else {
                 sys::MappedFile mapped(file);
-                if (mapped && TryParseBufferTwoPass(mapped.data(), mapped.size(), nullptr, false, context.get(), &fast_result)) {
+                if (mapped &&
+                    TryParseBufferTwoPass(
+                        mapped.data(), mapped.size(), nullptr, false, context.get(), &fast_result, options)) {
                     return fast_result;
                 }
             }
@@ -11264,8 +11838,8 @@ inline Result ParseFile(const std::filesystem::path& filepath, const MaterialLib
                 HANDLE hMapping = CreateFileMappingA(file.handle(), nullptr, PAGE_READONLY, 0, 0, nullptr);
                 if (hMapping != nullptr) {
                     Result fast_result{};
-                    bool   ok =
-                        TryParseBufferTwoPass(nullptr, file_size, nullptr, low_ram, context.get(), &fast_result, hMapping);
+                    bool   ok = TryParseBufferTwoPass(
+                        nullptr, file_size, nullptr, low_ram, context.get(), &fast_result, options, hMapping);
                     CloseHandle(hMapping);
                     if (ok) {
                         return fast_result;
@@ -11276,7 +11850,7 @@ inline Result ParseFile(const std::filesystem::path& filepath, const MaterialLib
                 if (mapped) {
                     Result fast_result{};
                     if (TryParseBufferTwoPass(
-                            mapped.data(), mapped.size(), &mapped, low_ram, context.get(), &fast_result)) {
+                            mapped.data(), mapped.size(), &mapped, low_ram, context.get(), &fast_result, options)) {
                         return fast_result;
                     }
                 }
@@ -11285,7 +11859,8 @@ inline Result ParseFile(const std::filesystem::path& filepath, const MaterialLib
             sys::MappedFile mapped(file);
             if (mapped) {
                 Result fast_result{};
-                if (TryParseBufferTwoPass(mapped.data(), mapped.size(), &mapped, low_ram, context.get(), &fast_result)) {
+                if (TryParseBufferTwoPass(
+                        mapped.data(), mapped.size(), &mapped, low_ram, context.get(), &fast_result, options)) {
                     return fast_result;
                 }
             }
@@ -11301,10 +11876,10 @@ inline Result ParseFile(const std::filesystem::path& filepath, const MaterialLib
 
     auto t1 = std::chrono::steady_clock::now();
 
-    if (file_size <= kSingleThreadCutoff) {
+    if (file_size <= kSingleThreadCutoff || options.max_threads == 1) {
         ParseFileSequential(&file, &chunks, context);
     } else {
-        ParseFileParallel(&file, &chunks, context);
+        ParseFileParallel(&file, &chunks, context, options.max_threads);
     }
 
     auto t2 = std::chrono::steady_clock::now();
@@ -11329,6 +11904,8 @@ inline Result ParseFile(const std::filesystem::path& filepath, const MaterialLib
 
     context->debug.merge.total_time = t2 - t1;
 
+    ApplyPostOptionsLegacy(result, options);
+
     // std::cout << DumpDebug(*context);
 
     auto memory = size_t{ 0 };
@@ -11347,7 +11924,10 @@ inline Result ParseFile(const std::filesystem::path& filepath, const MaterialLib
     return result;
 }
 
-inline Result ParseStream(std::istream& is, const MaterialLibrary& material_library)
+inline Result ParseStream(
+    std::istream&          is,
+    const MaterialLibrary& material_library,
+    const ParseOptions&    options = ParseOptions{})
 {
     auto context                  = std::make_shared<SharedContext>();
     auto chunks                   = std::vector<Chunk>(1);
@@ -11358,7 +11938,7 @@ inline Result ParseStream(std::istream& is, const MaterialLibrary& material_libr
     auto material_library_value   = &material_library.Value();
     auto default_material_library = MaterialLibrary::SearchPaths({}, Load::Optional);
 
-    if (std::get_if<std::nullptr_t>(material_library_value) != nullptr) {
+    if (options.skip_materials || std::get_if<std::nullptr_t>(material_library_value) != nullptr) {
         context->material.library = nullptr;
     } else if (std::get_if<std::monostate>(material_library_value) != nullptr) {
         if (material_library.Policy()) {
@@ -11414,7 +11994,7 @@ inline Result ParseStream(std::istream& is, const MaterialLibrary& material_libr
                     if (!is.bad()) {
                         const size_t got = static_cast<size_t>(is.gcount());
                         Result       fast_result{};
-                        if (TryParseBufferTwoPass(dst, got, nullptr, false, context.get(), &fast_result)) {
+                        if (TryParseBufferTwoPass(dst, got, nullptr, false, context.get(), &fast_result, options)) {
                             return fast_result;
                         }
                         // Fallback to exact 1-pass diagnostics using the already-read buffer (no rewind needed)
@@ -11465,6 +12045,8 @@ inline Result ParseStream(std::istream& is, const MaterialLibrary& material_libr
 
     context->debug.merge.total_time = t2 - t1;
 
+    ApplyPostOptionsLegacy(result, options);
+
     // std::cout << DumpDebug(*context);
 
     // Free memory in a different thread
@@ -11473,6 +12055,87 @@ inline Result ParseStream(std::istream& is, const MaterialLibrary& material_libr
         recycle.detach();
     }
 
+    return result;
+}
+
+inline Result ParseBuffer(
+    std::string_view       obj_data,
+    const MaterialLibrary& material_library,
+    const ParseOptions&    options = ParseOptions{})
+{
+    auto context                  = std::make_shared<SharedContext>();
+    auto material_library_value   = &material_library.Value();
+    auto default_material_library = MaterialLibrary::SearchPaths({}, Load::Optional);
+
+    if (options.skip_materials || std::get_if<std::nullptr_t>(material_library_value) != nullptr) {
+        context->material.library = nullptr;
+    } else if (std::get_if<std::monostate>(material_library_value) != nullptr) {
+        if (material_library.Policy()) {
+            return Result{ Attributes{}, Shapes{}, Materials{}, Error{ rapidobj_errc::InvalidArgumentsError } };
+        }
+        context->material.library = &default_material_library;
+    } else if (auto* paths = std::get_if<std::vector<std::filesystem::path>>(material_library_value)) {
+        if (paths->empty()) {
+            return Result{ Attributes{}, Shapes{}, Materials{}, Error{ rapidobj_errc::InvalidArgumentsError } };
+        }
+        if (std::any_of(paths->begin(), paths->end(), [](auto& path) { return path.is_relative(); })) {
+            return Result{ Attributes{}, Shapes{}, Materials{}, Error{ rapidobj_errc::MaterialRelativePathError } };
+        }
+        context->material.library = &material_library;
+    } else if (std::get_if<std::string_view>(material_library_value) != nullptr) {
+        context->material.library = &material_library;
+    } else {
+        return Result{ Attributes{}, Shapes{}, Materials{}, Error{ rapidobj_errc::InternalError } };
+    }
+
+    if (obj_data.empty()) {
+        return Result{};
+    }
+
+    Result fast_result{};
+    if (TryParseBufferTwoPass(
+            obj_data.data(), obj_data.size(), nullptr, false, context.get(), &fast_result, options)) {
+        return fast_result;
+    }
+
+    // Fallback to exact 1-pass diagnostics over the read-only buffer (zero copy)
+    context->material.library_name.clear();
+    context->material.parse_result = {};
+
+    struct ConstMemStreamBuf final : std::streambuf {
+        ConstMemStreamBuf(const char* ptr, size_t len) noexcept
+        {
+            char* p = const_cast<char*>(ptr);
+            setg(p, p, p + len);
+        }
+    };
+
+    ConstMemStreamBuf mem_buf(obj_data.data(), obj_data.size());
+    std::istream      mem_stream(&mem_buf);
+
+    auto chunks                 = std::vector<Chunk>(1);
+    auto source                 = DataSource(&mem_stream);
+    auto num_blocks             = std::numeric_limits<size_t>::max();
+    auto stop_parsing_after_eol = false;
+    auto chunk                  = &chunks.front();
+
+    context->thread.concurrency   = 1;
+    context->parsing.thread_count = 1;
+
+    context->debug.io.num_requests.resize(1);
+    context->debug.io.num_bytes_read.resize(1);
+    context->debug.io.submit_time.resize(1);
+    context->debug.io.wait_time.resize(1);
+    context->debug.parse.time.resize(1);
+
+    ProcessBlocks(source, 0, 0, num_blocks, stop_parsing_after_eol, chunk, context);
+
+    if (chunks.front().error.code) {
+        return Result{ Attributes{}, Shapes{}, Materials{}, chunks.front().error };
+    }
+
+    auto result = Merge(chunks, context);
+    ApplyPostOptionsLegacy(result, options);
     return result;
 }
 
@@ -11837,11 +12500,12 @@ inline bool TriangulateTasksSequential(const Array<float>& positions, const std:
     return true;
 }
 
-inline bool Triangulate(Result& result)
+inline bool Triangulate(Result& result, const BufferAllocator* allocator, size_t max_threads)
 {
     auto mesh_tasks = std::vector<TriangulateTask>();
     auto tasks      = std::vector<TriangulateTask>();
     auto meshes     = std::vector<Mesh>(result.shapes.size());
+    bool alloc_oom  = false;
 
     tasks.reserve(result.shapes.size());
 
@@ -11908,10 +12572,22 @@ inline bool Triangulate(Result& result)
             mesh_tasks.emplace_back(&mesh, nullptr, cost, isrc_begin, idst_begin, fsrc_begin, fdst_begin, size);
         }
 
-        meshes[i].indices             = AllocateFastArray<Index>(3 * triangle_sum);
-        meshes[i].num_face_vertices   = AllocateFastArray<uint8_t>(triangle_sum);
-        meshes[i].material_ids        = AllocateFastArray<int32_t>(mesh.material_ids.empty() ? 0 : triangle_sum);
-        meshes[i].smoothing_group_ids = AllocateFastArray<uint32_t>(mesh.smoothing_group_ids.empty() ? 0 : triangle_sum);
+        meshes[i].indices =
+            AllocateFastArray<Index>(3 * triangle_sum, BufferKind::MeshIndices, allocator, &alloc_oom);
+        meshes[i].num_face_vertices =
+            AllocateFastArray<uint8_t>(triangle_sum, BufferKind::MeshFaceVertices, allocator, &alloc_oom);
+        meshes[i].material_ids = AllocateFastArray<int32_t>(
+            mesh.material_ids.empty() ? 0 : triangle_sum, BufferKind::MeshMaterialIds, allocator, &alloc_oom);
+        meshes[i].smoothing_group_ids = AllocateFastArray<uint32_t>(
+            mesh.smoothing_group_ids.empty() ? 0 : triangle_sum,
+            BufferKind::MeshSmoothingGroupIds,
+            allocator,
+            &alloc_oom);
+
+        if (RAPIDOBJ_UNLIKELY(alloc_oom)) {
+            result.error = Error{ std::make_error_code(std::errc::not_enough_memory), {}, {} };
+            return false;
+        }
 
         for (auto& task : mesh_tasks) {
             task.dst = &meshes[i];
@@ -11930,7 +12606,8 @@ inline bool Triangulate(Result& result)
         total_cost += task.cost;
     }
 
-    auto hardware_threads = GetHardwareConcurrency();
+    auto hw_all           = GetHardwareConcurrency();
+    auto hardware_threads = max_threads ? std::min<size_t>(hw_all, max_threads) : hw_all;
     auto cost_threads     = std::max<size_t>(1, total_cost / (kTriangulateSubdivideCost / 2));
     auto concurrency      = std::min({ hardware_threads, tasks.size(), cost_threads });
     bool success          = true;
@@ -11948,8 +12625,12 @@ inline bool Triangulate(Result& result)
     auto old_meshes = std::vector<Mesh>();
     old_meshes.reserve(result.shapes.size());
 
+    bool has_custom_old = false;
     for (size_t i = 0; i != result.shapes.size(); ++i) {
         if (!meshes[i].indices.empty()) {
+            const auto& m = result.shapes[i].mesh;
+            has_custom_old |= m.indices.is_custom_allocated() || m.num_face_vertices.is_custom_allocated() ||
+                              m.material_ids.is_custom_allocated() || m.smoothing_group_ids.is_custom_allocated();
             old_meshes.push_back(std::move(result.shapes[i].mesh));
             result.shapes[i].mesh = std::move(meshes[i]);
         }
@@ -11961,8 +12642,8 @@ inline bool Triangulate(Result& result)
         memory += SizeInBytes(old_mesh);
     }
 
-    // Free memory in a different thread only when ample RAM is available
-    if (memory > kMemoryRecyclingSize) {
+    // Free memory in a different thread only when ample RAM is available and all buffers are default-allocated
+    if (!has_custom_old && memory > kMemoryRecyclingSize) {
         const size_t avail_ram = QueryAvailableMemoryBytes();
         if (memory < (avail_ram / 4)) {
             auto recycle = std::thread([](std::vector<Mesh>&&) {}, std::move(old_meshes));
@@ -11986,10 +12667,16 @@ inline Result ParseFile(const std::filesystem::path& obj_filepath, const Materia
     return detail::ParseFile(obj_filepath, mtl_library);
 }
 
+inline Result ParseFile(
+    const std::filesystem::path& obj_filepath,
+    const MaterialLibrary&       mtl_library,
+    const ParseOptions&          options)
+{
+    return detail::ParseFile(obj_filepath, mtl_library, options);
+}
+
 /// <summary>
 /// Loads and parses Wavefront geometry definition data from an input stream.
-/// Because input streams are sequential, which prevents parsing parallelization,
-/// this function is less performant compared to the ParseFile() function.
 /// </summary>
 /// <param name="obj_stream"> : input stream to parse.</param>
 /// <param name="mtl_library"> : optional material library.</param>
@@ -11997,6 +12684,29 @@ inline Result ParseFile(const std::filesystem::path& obj_filepath, const Materia
 inline Result ParseStream(std::istream& obj_stream, const MaterialLibrary& mtl_library)
 {
     return detail::ParseStream(obj_stream, mtl_library);
+}
+
+inline Result ParseStream(
+    std::istream&          obj_stream,
+    const MaterialLibrary& mtl_library,
+    const ParseOptions&    options)
+{
+    return detail::ParseStream(obj_stream, mtl_library, options);
+}
+
+/// <summary>
+/// Parses Wavefront geometry definition data directly from an in-memory buffer with zero copies.
+/// </summary>
+/// <param name="obj_data"> : view over the UTF-8/ASCII .obj bytes.</param>
+/// <param name="mtl_library"> : optional material library.</param>
+/// <param name="options"> : optional parsing, filtering, triangulation, threading, and allocator controls.</param>
+/// <returns>Parsed data stored in Result class.</returns>
+inline Result ParseBuffer(
+    std::string_view       obj_data,
+    const MaterialLibrary& mtl_library,
+    const ParseOptions&    options)
+{
+    return detail::ParseBuffer(obj_data, mtl_library, options);
 }
 
 inline bool Triangulate(Result& result)
