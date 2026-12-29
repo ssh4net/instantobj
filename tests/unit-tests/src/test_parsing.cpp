@@ -1,5 +1,7 @@
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <new>
 #include <set>
 #include <sstream>
@@ -1373,6 +1375,396 @@ TEST_CASE("rapidobj::BufferAllocator")
             CHECK(res.shapes.empty());
             CHECK(state.live_allocs == 0);
             CHECK(state.live_bytes == 0);
+        }
+    }
+}
+
+namespace {
+
+void DecodeOctahedralS16(int16_t ox_i, int16_t oy_i, float out[3]) noexcept
+{
+    const float ox = static_cast<float>(ox_i) / 32767.0f;
+    const float oy = static_cast<float>(oy_i) / 32767.0f;
+    float       nx = ox;
+    float       ny = oy;
+    float       nz = 1.0f - std::fabs(ox) - std::fabs(oy);
+    if (nz < 0.0f) {
+        const float fx = (1.0f - std::fabs(ny)) * (nx >= 0.0f ? 1.0f : -1.0f);
+        const float fy = (1.0f - std::fabs(nx)) * (ny >= 0.0f ? 1.0f : -1.0f);
+        nx             = fx;
+        ny             = fy;
+    }
+    const float inv = 1.0f / std::sqrt(nx * nx + ny * ny + nz * nz);
+    out[0]          = nx * inv;
+    out[1]          = ny * inv;
+    out[2]          = nz * inv;
+}
+
+template <typename T>
+bool PodArraysEqual(const Array<T>& a, const Array<T>& b) noexcept
+{
+    if (a.size() != b.size()) {
+        return false;
+    }
+    if (a.empty()) {
+        return true;
+    }
+    return std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
+}
+
+} // namespace
+
+TEST_CASE("rapidobj::BuildGpuMesh")
+{
+    SUBCASE("vertex unification, seam splitting, auto-triangulation, and material submeshes")
+    {
+        const std::string mtl =
+            "newmtl matA\nKd 1 0 0\n"
+            "newmtl matB\nKd 0 1 0\n";
+        // Position 1 is referenced with two different UVs/normals (seam split), while shared corners merge.
+        const std::string obj =
+            "mtllib test.mtl\n"
+            "o shape0\n"
+            "v 0 0 0 1 0 0\n"
+            "v 1 0 0 0 1 0\n"
+            "v 1 1 0 0 0 1\n"
+            "v 0 1 0 1 1 0\n"
+            "vt 0.0 0.0\n"
+            "vt 1.0 0.0\n"
+            "vt 1.0 1.0\n"
+            "vt 0.0 1.0\n"
+            "vt 0.5 0.5\n"
+            "vn 0 0 1\n"
+            "vn 0 1 0\n"
+            "usemtl matA\n"
+            "f 1/1/1 2/2/1 3/3/1 4/4/1\n" // quad -> 2 triangles (matA)
+            "usemtl matB\n"
+            "f 1/5/2 2/2/1 3/3/1\n" // seam on pos 1 (matB)
+            "usemtl matA\n"
+            "f 1/1/1 3/3/1 4/4/1\n" // interleaved matA -> bucketed with first matA!
+            "o shape1\n"
+            "usemtl matB\n"
+            "f 2/2/1 3/3/1 4/4/1\n";
+
+        auto parsed = rapidobj::ParseBuffer(obj, MaterialLibrary::String(mtl));
+        REQUIRE(!parsed.error);
+
+        GpuMeshOptions opts{};
+        opts.split_by_material     = true;
+        opts.merge_shapes          = false;
+        opts.prefer_uint16_indices = true;
+        auto gpu                   = rapidobj::BuildGpuMesh(parsed, opts);
+        REQUIRE(!gpu.error);
+
+        // 4 base corners + 1 seam split at pos 1 (1/5/2) = 5 unique vertices
+        CHECK(gpu.vertex_count == 5);
+        CHECK(gpu.index_count == 15); // 5 triangles total
+        CHECK(gpu.indices16.size() == 15);
+        CHECK(gpu.indices32.empty());
+        CHECK(gpu.positions.size() == 15);
+        CHECK(gpu.normals_f32.size() == 15);
+        CHECK(gpu.texcoords_f32.size() == 10);
+        CHECK(gpu.colors_f32.size() == 15);
+
+        // Submeshes: (shape0, matA)=3 tris (9 idx), (shape0, matB)=1 tri (3 idx), (shape1, matB)=1 tri (3 idx)
+        REQUIRE(gpu.submeshes.size() == 3);
+        CHECK(gpu.submeshes[0].shape_index == 0);
+        CHECK(gpu.submeshes[0].material_id == 0);
+        CHECK(gpu.submeshes[0].first_index == 0);
+        CHECK(gpu.submeshes[0].index_count == 9);
+        CHECK(gpu.submeshes[1].shape_index == 0);
+        CHECK(gpu.submeshes[1].material_id == 1);
+        CHECK(gpu.submeshes[1].first_index == 9);
+        CHECK(gpu.submeshes[1].index_count == 3);
+        CHECK(gpu.submeshes[2].shape_index == 1);
+        CHECK(gpu.submeshes[2].material_id == 1);
+        CHECK(gpu.submeshes[2].first_index == 12);
+        CHECK(gpu.submeshes[2].index_count == 3);
+
+        // Bounds check: unit square in XY
+        CHECK(gpu.bounds.aabb_min[0] == doctest::Approx(0.0f));
+        CHECK(gpu.bounds.aabb_min[1] == doctest::Approx(0.0f));
+        CHECK(gpu.bounds.aabb_max[0] == doctest::Approx(1.0f));
+        CHECK(gpu.bounds.aabb_max[1] == doctest::Approx(1.0f));
+        CHECK(gpu.bounds.sphere_radius == doctest::Approx(std::sqrt(0.5f)).epsilon(1e-4));
+
+        // merge_shapes = true merges (shape0, matB) and (shape1, matB) -> 2 submeshes total
+        opts.merge_shapes = true;
+        auto merged       = rapidobj::BuildGpuMesh(parsed, opts);
+        REQUIRE(!merged.error);
+        REQUIRE(merged.submeshes.size() == 2);
+        CHECK(merged.submeshes[0].shape_index == 0xFFFFFFFFu);
+        CHECK(merged.submeshes[0].material_id == 0);
+        CHECK(merged.submeshes[0].index_count == 9);
+        CHECK(merged.submeshes[1].material_id == 1);
+        CHECK(merged.submeshes[1].index_count == 6);
+    }
+
+    SUBCASE("compact GPU formats (OctahedralS16, Float16x2, Rgba8Unorm, float4 positions) and smooth normal generation")
+    {
+        // Exact IEEE binary16 checks
+        CHECK(detail::Float32ToFloat16Bits(0.0f) == 0x0000u);
+        CHECK(detail::Float32ToFloat16Bits(-0.0f) == 0x8000u);
+        CHECK(detail::Float32ToFloat16Bits(0.25f) == 0x3400u);
+        CHECK(detail::Float32ToFloat16Bits(0.5f) == 0x3800u);
+        CHECK(detail::Float32ToFloat16Bits(1.0f) == 0x3C00u);
+        CHECK(detail::Float32ToFloat16Bits(-0.5f) == 0xB800u);
+        CHECK(detail::Float32ToFloat16Bits(65504.0f) == 0x7BFFu);
+        CHECK(detail::Float32ToFloat16Bits(1.0f / 16777216.0f) == 0x0001u); // 2^-24 smallest subnormal
+
+        // Octahedral round-trip across cardinal & diagonal directions
+        const float dirs[8][3] = {
+            { 1.0f, 0.0f, 0.0f },  { -1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f },   { 0.0f, -1.0f, 0.0f },
+            { 0.0f, 0.0f, 1.0f },  { 0.0f, 0.0f, -1.0f }, { 1.0f, 2.0f, 3.0f },   { -2.0f, -1.0f, -3.0f },
+        };
+        for (size_t i = 0; i < 8; ++i) {
+            int16_t enc[2] = {};
+            detail::EncodeOctahedralS16(dirs[i][0], dirs[i][1], dirs[i][2], enc);
+            float dec[3] = {};
+            DecodeOctahedralS16(enc[0], enc[1], dec);
+            const float inv =
+                1.0f / std::sqrt(dirs[i][0] * dirs[i][0] + dirs[i][1] * dirs[i][1] + dirs[i][2] * dirs[i][2]);
+            const float dot = dec[0] * dirs[i][0] * inv + dec[1] * dirs[i][1] * inv + dec[2] * dirs[i][2] * inv;
+            CHECK(dot > 0.9999f);
+        }
+
+        // Position-only + UV + vertex color OBJ (no vn -> generate_normals_if_missing)
+        const std::string obj =
+            "v 0 0 0 1.0 0.0 0.5\n"
+            "v 1 0 0 0.0 1.0 0.0\n"
+            "v 1 1 0 0.0 0.0 1.0\n"
+            "v 0 1 0 1.0 1.0 1.0\n"
+            "vt 0.25 0.5\n"
+            "vt 1.0 -0.5\n"
+            "f 1/1 2/2 3/1 4/2\n";
+        auto parsed = rapidobj::ParseBuffer(obj, MaterialLibrary::Ignore());
+        REQUIRE(!parsed.error);
+        CHECK(parsed.attributes.normals.empty());
+
+        GpuMeshOptions opts{};
+        opts.normal_format               = GpuNormalFormat::OctahedralS16;
+        opts.texcoord_format             = GpuTexcoordFormat::Float16x2;
+        opts.color_format                = GpuColorFormat::Rgba8Unorm;
+        opts.pad_positions_to_vec4       = true;
+        opts.prefer_uint16_indices       = false;
+        opts.generate_normals_if_missing = true;
+
+        auto gpu = rapidobj::BuildGpuMesh(parsed, opts);
+        REQUIRE(!gpu.error);
+        CHECK(gpu.position_stride_floats == 4);
+        CHECK(gpu.positions.size() == gpu.vertex_count * 4u);
+        for (uint32_t v = 0; v < gpu.vertex_count; ++v) {
+            CHECK(gpu.positions[v * 4u + 3u] == 1.0f);
+        }
+        CHECK(gpu.normals_f32.empty());
+        CHECK(gpu.normals_oct16.size() == gpu.vertex_count * 2u);
+        for (uint32_t v = 0; v < gpu.vertex_count; ++v) {
+            float n[3] = {};
+            DecodeOctahedralS16(gpu.normals_oct16[v * 2u + 0u], gpu.normals_oct16[v * 2u + 1u], n);
+            CHECK(n[2] > 0.9999f); // CCW XY quad normal is +Z
+        }
+        CHECK(gpu.texcoords_f32.empty());
+        CHECK(gpu.texcoords_f16.size() == gpu.vertex_count * 2u);
+        CHECK(gpu.texcoords_f16[0] == 0x3400u); // 0.25
+        CHECK(gpu.texcoords_f16[1] == 0x3800u); // 0.5
+        CHECK(gpu.colors_f32.empty());
+        CHECK(gpu.colors_rgba8.size() == gpu.vertex_count * 4u);
+        CHECK(gpu.colors_rgba8[0] == 255u);
+        CHECK(gpu.colors_rgba8[1] == 0u);
+        CHECK(gpu.colors_rgba8[2] == 128u);
+        CHECK(gpu.colors_rgba8[3] == 255u);
+        CHECK(gpu.indices16.empty());
+        CHECK(gpu.indices32.size() == 6);
+    }
+
+    SUBCASE("meshlets respect limits, preserve all triangles, and compute valid bounds + backface cones")
+    {
+        // Build a 10x10 planar grid in XY (100 vertices, 162 triangles, all facing +Z)
+        std::string obj;
+        obj.reserve(8192);
+        const int N = 10;
+        for (int y = 0; y < N; ++y) {
+            for (int x = 0; x < N; ++x) {
+                obj += "v " + std::to_string(x) + " " + std::to_string(y) + " 0\n";
+            }
+        }
+        for (int y = 0; y < N - 1; ++y) {
+            for (int x = 0; x < N - 1; ++x) {
+                const int v0 = y * N + x + 1;
+                const int v1 = v0 + 1;
+                const int v2 = v0 + N;
+                const int v3 = v2 + 1;
+                obj += "f " + std::to_string(v0) + " " + std::to_string(v1) + " " + std::to_string(v3) + "\n";
+                obj += "f " + std::to_string(v0) + " " + std::to_string(v3) + " " + std::to_string(v2) + "\n";
+            }
+        }
+        auto parsed = rapidobj::ParseBuffer(obj, MaterialLibrary::Ignore());
+        REQUIRE(!parsed.error);
+
+        GpuMeshOptions opts{};
+        opts.build_meshlets        = true;
+        opts.max_meshlet_vertices  = 16;
+        opts.max_meshlet_triangles = 18;
+        auto gpu                   = rapidobj::BuildGpuMesh(parsed, opts);
+        REQUIRE(!gpu.error);
+        REQUIRE(gpu.submeshes.size() == 1);
+        CHECK(gpu.meshlets.size() >= 9);
+        CHECK(gpu.meshlets.size() == gpu.meshlet_bounds.size());
+        CHECK(gpu.submeshes[0].first_meshlet == 0);
+        CHECK(gpu.submeshes[0].meshlet_count == gpu.meshlets.size());
+
+        uint32_t total_ml_tris = 0;
+        for (size_t mi = 0; mi < gpu.meshlets.size(); ++mi) {
+            const GpuMeshlet&       ml = gpu.meshlets[mi];
+            const GpuMeshletBounds& mb = gpu.meshlet_bounds[mi];
+            CHECK(ml.vertex_count >= 3);
+            CHECK(ml.vertex_count <= 16);
+            CHECK(ml.triangle_count >= 1);
+            CHECK(ml.triangle_count <= 18);
+            total_ml_tris += ml.triangle_count;
+
+            // Every vertex in meshlet must lie inside its bounding sphere
+            for (uint32_t lv = 0; lv < ml.vertex_count; ++lv) {
+                const uint32_t gv = gpu.meshlet_vertices[ml.vertex_offset + lv];
+                CHECK(gv < gpu.vertex_count);
+                const float* p  = gpu.positions.data() + static_cast<size_t>(gv) * 3;
+                const float  dx = p[0] - mb.center[0];
+                const float  dy = p[1] - mb.center[1];
+                const float  dz = p[2] - mb.center[2];
+                CHECK(std::sqrt(dx * dx + dy * dy + dz * dz) <= mb.radius + 1e-4f);
+            }
+            // Every local triangle index must be < ml.vertex_count
+            for (uint32_t t = 0; t < ml.triangle_count * 3u; ++t) {
+                CHECK(gpu.meshlet_triangles[ml.triangle_offset + t] < ml.vertex_count);
+            }
+            // Planar +Z mesh -> tight +Z backface cone
+            CHECK(mb.cone_axis_s8[0] == 0);
+            CHECK(mb.cone_axis_s8[1] == 0);
+            CHECK(mb.cone_axis_s8[2] == 127);
+            CHECK(mb.cone_cutoff < 0.01f);
+            CHECK(mb.cone_cutoff_s8 <= 1);
+        }
+        CHECK(total_ml_tris * 3u == gpu.index_count);
+    }
+
+    SUBCASE("large 64-bucket parallel path (>65536 positions) is bit-exact across max_threads=1 vs 4")
+    {
+        // Build a synthetic Result directly with 70,000 positions (>65536 triggers parallel 64-bucket path)
+        const uint32_t P = 70000;
+        const uint32_t T = 70000;
+        Result         synth{};
+        synth.attributes.positions = Array<float>(static_cast<size_t>(P) * 3);
+        synth.attributes.texcoords = Array<float>(static_cast<size_t>(P) * 2);
+        synth.attributes.normals   = Array<float>(static_cast<size_t>(P) * 3);
+        for (uint32_t i = 0; i < P; ++i) {
+            synth.attributes.positions[i * 3u + 0u] = static_cast<float>(i & 255u);
+            synth.attributes.positions[i * 3u + 1u] = static_cast<float>((i >> 8) & 255u);
+            synth.attributes.positions[i * 3u + 2u] = static_cast<float>(i) * 0.001f;
+            synth.attributes.texcoords[i * 2u + 0u] = static_cast<float>(i & 63u) / 64.0f;
+            synth.attributes.texcoords[i * 2u + 1u] = static_cast<float>((i >> 6) & 63u) / 64.0f;
+            synth.attributes.normals[i * 3u + 0u]   = 0.0f;
+            synth.attributes.normals[i * 3u + 1u]   = 0.0f;
+            synth.attributes.normals[i * 3u + 2u]   = 1.0f;
+        }
+        Shape sh{};
+        sh.name                   = "big";
+        sh.mesh.indices           = Array<Index>(static_cast<size_t>(T) * 3);
+        sh.mesh.num_face_vertices = Array<uint8_t>(T);
+        for (uint32_t t = 0; t < T; ++t) {
+            const int v0 = static_cast<int>(t);
+            const int v1 = static_cast<int>((t + 1u) % P);
+            const int v2 = static_cast<int>((t + 257u) % P);
+            // Alternate UV on every 10th triangle to exercise seam overflow chains across buckets
+            const int uv0                  = (t % 10u == 0u) ? ((v0 + 1) % static_cast<int>(P)) : v0;
+            sh.mesh.indices[t * 3u + 0u]   = Index{ v0, uv0, v0 };
+            sh.mesh.indices[t * 3u + 1u]   = Index{ v1, v1, v1 };
+            sh.mesh.indices[t * 3u + 2u]   = Index{ v2, v2, v2 };
+            sh.mesh.num_face_vertices[t]   = 3u;
+        }
+        synth.shapes.push_back(std::move(sh));
+
+        GpuMeshOptions opts1{};
+        opts1.normal_format   = GpuNormalFormat::OctahedralS16;
+        opts1.texcoord_format = GpuTexcoordFormat::Float16x2;
+        opts1.build_meshlets  = true;
+        opts1.max_threads     = 1;
+
+        GpuMeshOptions opts4 = opts1;
+        opts4.max_threads    = 4;
+
+        auto g1 = rapidobj::BuildGpuMesh(synth, opts1);
+        auto g4 = rapidobj::BuildGpuMesh(synth, opts4);
+        REQUIRE(!g1.error);
+        REQUIRE(!g4.error);
+        CHECK(g1.vertex_count > P); // seam splits created extra vertices
+        CHECK(g1.vertex_count == g4.vertex_count);
+        CHECK(g1.index_count == g4.index_count);
+        CHECK(g1.indices16.empty());
+        CHECK(g1.indices32.size() == static_cast<size_t>(T) * 3);
+        CHECK(PodArraysEqual(g1.positions, g4.positions));
+        CHECK(PodArraysEqual(g1.normals_oct16, g4.normals_oct16));
+        CHECK(PodArraysEqual(g1.texcoords_f16, g4.texcoords_f16));
+        CHECK(PodArraysEqual(g1.indices32, g4.indices32));
+        CHECK(PodArraysEqual(g1.meshlets, g4.meshlets));
+        CHECK(PodArraysEqual(g1.meshlet_vertices, g4.meshlet_vertices));
+        CHECK(PodArraysEqual(g1.meshlet_triangles, g4.meshlet_triangles));
+        CHECK(PodArraysEqual(g1.meshlet_bounds, g4.meshlet_bounds));
+        CHECK(std::memcmp(&g1.bounds, &g4.bounds, sizeof(GpuBounds)) == 0);
+    }
+
+    SUBCASE("custom BufferAllocator covers all Gpu* BufferKinds with 16B alignment, zero leaks, and clean OOM")
+    {
+        const std::string obj = MakeRichSampleObj(false);
+        auto              parsed = rapidobj::ParseBuffer(obj, MaterialLibrary::String(kSampleMtl));
+        REQUIRE(!parsed.error);
+
+        TrackingAllocState state{};
+        GpuMeshOptions     opts{};
+        opts.normal_format        = GpuNormalFormat::OctahedralS16;
+        opts.texcoord_format      = GpuTexcoordFormat::Float16x2;
+        opts.color_format         = GpuColorFormat::Rgba8Unorm;
+        opts.build_meshlets       = true;
+        opts.allocator.allocate   = TrackingAlloc;
+        opts.allocator.deallocate = TrackingDealloc;
+        opts.allocator.user_data  = &state;
+
+        {
+            auto gpu = rapidobj::BuildGpuMesh(parsed, opts);
+            REQUIRE(!gpu.error);
+            CHECK(state.all_aligned);
+            CHECK(gpu.positions.is_custom_allocated());
+            CHECK(gpu.normals_oct16.is_custom_allocated());
+            CHECK(gpu.texcoords_f16.is_custom_allocated());
+            CHECK(gpu.colors_rgba8.is_custom_allocated());
+            CHECK(gpu.indices16.is_custom_allocated());
+            CHECK(gpu.meshlets.is_custom_allocated());
+            CHECK(gpu.meshlet_vertices.is_custom_allocated());
+            CHECK(gpu.meshlet_triangles.is_custom_allocated());
+            CHECK(gpu.meshlet_bounds.is_custom_allocated());
+            CHECK(state.seen_kinds.count(BufferKind::GpuPositions) == 1);
+            CHECK(state.seen_kinds.count(BufferKind::GpuNormals) == 1);
+            CHECK(state.seen_kinds.count(BufferKind::GpuTexcoords) == 1);
+            CHECK(state.seen_kinds.count(BufferKind::GpuColors) == 1);
+            CHECK(state.seen_kinds.count(BufferKind::GpuIndices) == 1);
+            CHECK(state.seen_kinds.count(BufferKind::GpuMeshlets) == 1);
+            CHECK(state.seen_kinds.count(BufferKind::GpuMeshletVertices) == 1);
+            CHECK(state.seen_kinds.count(BufferKind::GpuMeshletTriangles) == 1);
+            CHECK(state.seen_kinds.count(BufferKind::GpuMeshletBounds) == 1);
+        }
+        CHECK(state.live_allocs == 0);
+        CHECK(state.live_bytes == 0);
+
+        // OOM sweep across allocation indices -> clean not_enough_memory and zero leaks
+        for (size_t fail_at : { size_t(0), size_t(2), size_t(6), size_t(8) }) {
+            TrackingAllocState oom_state{};
+            oom_state.fail_after      = fail_at;
+            opts.allocator.user_data  = &oom_state;
+            auto gpu                  = rapidobj::BuildGpuMesh(parsed, opts);
+            CHECK(gpu.error.code == std::make_error_code(std::errc::not_enough_memory));
+            CHECK(gpu.positions.empty());
+            CHECK(gpu.meshlets.empty());
+            CHECK(oom_state.live_allocs == 0);
+            CHECK(oom_state.live_bytes == 0);
         }
     }
 }
