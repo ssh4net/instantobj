@@ -1768,3 +1768,278 @@ TEST_CASE("rapidobj::BuildGpuMesh")
         }
     }
 }
+
+TEST_CASE("rapidobj::WriteObjAndMtl")
+{
+    SUBCASE("lossless IEEE-754 round-trip for rich OBJ and full Phong+PBR MTL")
+    {
+        const std::string rich_mtl =
+            "newmtl pbr_mat\n"
+            "Ka 0.125 0.25 0.375\n"
+            "Kd 0.875 0.5 0.25\n"
+            "Ks 0.9 0.8 0.7\n"
+            "Kt 0.1 0.2 0.3\n"
+            "Ke 0.05 0.15 0.25\n"
+            "Ns 128.5\n"
+            "Ni 1.45\n"
+            "d 0.75\n"
+            "illum 2\n"
+            "Pr 0.35\n"
+            "Pm 0.85\n"
+            "Ps 0.2\n"
+            "Pc 0.4\n"
+            "Pcr 0.15\n"
+            "aniso 0.6\n"
+            "anisor 0.25\n"
+            "map_Kd -blendu off -clamp on -o 0.5 0.25 0 -s 2 2 1 -mm 0.1 1.2 diffuse.png\n"
+            "map_bump -bm 2.5 -imfchan r -texres 1024 bump.png\n"
+            "refl -type cube_top env.hdr\n"
+            "norm normal.png\n"
+            "map_Pr rough.png\n"
+            "map_Pm metal.png\n";
+
+        const std::string rich_obj =
+            "mtllib rich.mtl\n"
+            "o hero\n"
+            "v 0.12345679 -2.5 3.1415927 1.0 0.5 0.25\n"
+            "v 1.0 0.0 0.0 0.0 1.0 0.0\n"
+            "v 1.0 1.0 0.0 0.0 0.0 1.0\n"
+            "v 0.0 1.0 0.0 1.0 1.0 1.0\n"
+            "v 0.5 1.5 -0.25 0.25 0.75 0.5\n"
+            "vt 0.12345 0.87654\n"
+            "vt 1.0 0.0\n"
+            "vt 0.5 0.5\n"
+            "vn 0.0 0.0 1.0\n"
+            "vn 0.57735026 0.57735026 0.57735026\n"
+            "usemtl pbr_mat\n"
+            "s 1\n"
+            "f 1/1/1 2/2/1 3/3/2\n"
+            "f 1/1/1 2/2/1 3/3/2 4/2/2\n"
+            "s off\n"
+            "f 1/1/1 2/2/1 3/3/1 5/3/2 4/2/1\n"
+            "l 1/1 2/2 3/3\n"
+            "p 1\n"
+            "p 4\n"
+            "o second_shape\n"
+            "s 4\n"
+            "f 2/2/1 3/3/2 4/2/1\n";
+
+        auto orig = rapidobj::ParseBuffer(rich_obj, MaterialLibrary::String(rich_mtl));
+        REQUIRE(!orig.error);
+
+        std::string  out_obj;
+        std::string  out_mtl;
+        WriteOptions wopts{};
+        wopts.mtl_filename = "rich.mtl";
+        REQUIRE(!rapidobj::WriteBuffer(out_obj, orig, wopts));
+        REQUIRE(!rapidobj::WriteMtlBuffer(out_mtl, orig.materials));
+
+        // Stream parity check
+        std::ostringstream oss_obj;
+        std::ostringstream oss_mtl;
+        REQUIRE(!rapidobj::WriteStream(oss_obj, orig, wopts));
+        REQUIRE(!rapidobj::WriteMtlStream(oss_mtl, orig.materials));
+        CHECK(oss_obj.str() == out_obj);
+        CHECK(oss_mtl.str() == out_mtl);
+
+        auto reloaded = rapidobj::ParseBuffer(out_obj, MaterialLibrary::String(out_mtl));
+        REQUIRE(!reloaded.error);
+
+        CHECK(PodArraysEqual(reloaded.attributes.positions, orig.attributes.positions));
+        CHECK(PodArraysEqual(reloaded.attributes.texcoords, orig.attributes.texcoords));
+        CHECK(PodArraysEqual(reloaded.attributes.normals, orig.attributes.normals));
+        CHECK(PodArraysEqual(reloaded.attributes.colors, orig.attributes.colors));
+        REQUIRE(reloaded.shapes.size() == orig.shapes.size());
+        for (size_t i = 0; i < orig.shapes.size(); ++i) {
+            CHECK(reloaded.shapes[i].name == orig.shapes[i].name);
+            CHECK(IndexArraysEqual(reloaded.shapes[i].mesh.indices, orig.shapes[i].mesh.indices));
+            CHECK(reloaded.shapes[i].mesh.num_face_vertices == orig.shapes[i].mesh.num_face_vertices);
+            CHECK(reloaded.shapes[i].mesh.material_ids == orig.shapes[i].mesh.material_ids);
+            CHECK(reloaded.shapes[i].mesh.smoothing_group_ids == orig.shapes[i].mesh.smoothing_group_ids);
+            CHECK(IndexArraysEqual(reloaded.shapes[i].lines.indices, orig.shapes[i].lines.indices));
+            CHECK(reloaded.shapes[i].lines.num_line_vertices == orig.shapes[i].lines.num_line_vertices);
+            CHECK(IndexArraysEqual(reloaded.shapes[i].points.indices, orig.shapes[i].points.indices));
+        }
+
+        REQUIRE(reloaded.materials.size() == 1);
+        const Material& m0 = orig.materials[0];
+        const Material& m1 = reloaded.materials[0];
+        CHECK(m1.name == m0.name);
+        CHECK(m1.ambient == m0.ambient);
+        CHECK(m1.diffuse == m0.diffuse);
+        CHECK(m1.specular == m0.specular);
+        CHECK(m1.transmittance == m0.transmittance);
+        CHECK(m1.emission == m0.emission);
+        CHECK(m1.shininess == m0.shininess);
+        CHECK(m1.ior == m0.ior);
+        CHECK(m1.dissolve == m0.dissolve);
+        CHECK(m1.illum == m0.illum);
+        CHECK(m1.roughness == m0.roughness);
+        CHECK(m1.metallic == m0.metallic);
+        CHECK(m1.sheen == m0.sheen);
+        CHECK(m1.clearcoat_thickness == m0.clearcoat_thickness);
+        CHECK(m1.clearcoat_roughness == m0.clearcoat_roughness);
+        CHECK(m1.anisotropy == m0.anisotropy);
+        CHECK(m1.anisotropy_rotation == m0.anisotropy_rotation);
+        CHECK(m1.diffuse_texname == m0.diffuse_texname);
+        CHECK(m1.diffuse_texopt.blendu == false);
+        CHECK(m1.diffuse_texopt.clamp == true);
+        CHECK(m1.diffuse_texopt.origin_offset == m0.diffuse_texopt.origin_offset);
+        CHECK(m1.diffuse_texopt.scale == m0.diffuse_texopt.scale);
+        CHECK(m1.diffuse_texopt.brightness == m0.diffuse_texopt.brightness);
+        CHECK(m1.diffuse_texopt.contrast == m0.diffuse_texopt.contrast);
+        CHECK(m1.bump_texname == m0.bump_texname);
+        CHECK(m1.bump_texopt.bump_multiplier == m0.bump_texopt.bump_multiplier);
+        CHECK(m1.bump_texopt.imfchan == 'r');
+        CHECK(m1.bump_texopt.texture_resolution == 1024);
+        CHECK(m1.reflection_texname == m0.reflection_texname);
+        CHECK(m1.reflection_texopt.type == TextureType::CubeTop);
+        CHECK(m1.normal_texname == m0.normal_texname);
+        CHECK(m1.roughness_texname == m0.roughness_texname);
+        CHECK(m1.metallic_texname == m0.metallic_texname);
+    }
+
+    SUBCASE("WriteOptions filtering, flip_texcoord_v, float_precision, and CRLF")
+    {
+        const std::string obj = MakeRichSampleObj(false);
+        auto              orig = rapidobj::ParseBuffer(obj, MaterialLibrary::String(kSampleMtl));
+        REQUIRE(!orig.error);
+
+        WriteOptions opts{};
+        opts.write_texcoords = true;
+        opts.flip_texcoord_v = true;
+        opts.write_normals   = false;
+        opts.write_colors    = false;
+        opts.write_smoothing = false;
+        opts.write_materials = false;
+        opts.write_lines     = false;
+        opts.write_points    = false;
+        opts.use_crlf        = true;
+        opts.float_precision = 3;
+
+        std::string out_obj;
+        REQUIRE(!rapidobj::WriteBuffer(out_obj, orig, opts));
+        CHECK(out_obj.find("\r\n") != std::string::npos);
+
+        auto re = rapidobj::ParseBuffer(out_obj, MaterialLibrary::Ignore());
+        REQUIRE(!re.error);
+        CHECK(re.attributes.normals.empty());
+        CHECK(re.attributes.colors.empty());
+        CHECK(re.materials.empty());
+        REQUIRE(re.attributes.texcoords.size() == orig.attributes.texcoords.size());
+        CHECK(re.attributes.texcoords[1] == doctest::Approx(1.0f - 0.25f));
+        REQUIRE(re.shapes.size() == 2); // lines_only & points_only omitted
+        for (const auto& s : re.shapes) {
+            CHECK(s.lines.indices.empty());
+            CHECK(s.points.indices.empty());
+            for (const auto& idx : s.mesh.indices) {
+                CHECK(idx.normal_index == -1);
+                CHECK(idx.texcoord_index >= 0);
+            }
+        }
+    }
+
+    SUBCASE("WriteFile round-trip with companion .mtl and error checks")
+    {
+        const std::string obj = MakeRichSampleObj(false);
+        auto              orig = rapidobj::ParseBuffer(obj, MaterialLibrary::String(kSampleMtl));
+        REQUIRE(!orig.error);
+
+        const auto tmp_dir  = std::filesystem::temp_directory_path();
+        const auto obj_path = tmp_dir / "rapidobj_w5_unit_test_roundtrip.obj";
+        const auto mtl_path = tmp_dir / "rapidobj_w5_unit_test_roundtrip.mtl";
+
+        std::error_code ec_rm;
+        std::filesystem::remove(obj_path, ec_rm);
+        std::filesystem::remove(mtl_path, ec_rm);
+
+        Error werr = rapidobj::WriteFile(obj_path, orig);
+        REQUIRE(!werr);
+        CHECK(std::filesystem::exists(obj_path));
+        CHECK(std::filesystem::exists(mtl_path));
+
+        auto reloaded = rapidobj::ParseFile(obj_path);
+        REQUIRE(!reloaded.error);
+        CHECK(PodArraysEqual(reloaded.attributes.positions, orig.attributes.positions));
+        CHECK(PodArraysEqual(reloaded.attributes.texcoords, orig.attributes.texcoords));
+        CHECK(PodArraysEqual(reloaded.attributes.normals, orig.attributes.normals));
+        CHECK(reloaded.materials.size() == orig.materials.size());
+
+        std::filesystem::remove(obj_path, ec_rm);
+        std::filesystem::remove(mtl_path, ec_rm);
+
+        // Error checks
+        CHECK(rapidobj::WriteFile("", orig).code == std::make_error_code(std::errc::invalid_argument));
+        CHECK(rapidobj::WriteMtlFile("", orig.materials).code == std::make_error_code(std::errc::invalid_argument));
+
+        Result err_res{};
+        err_res.error = Error{ std::make_error_code(std::errc::not_enough_memory) };
+        std::string dummy;
+        CHECK(rapidobj::WriteBuffer(dummy, err_res).code == std::make_error_code(std::errc::not_enough_memory));
+    }
+
+    SUBCASE("parallel multi-chunk export (>131072 faces) is byte-exact across max_threads=1 vs 4")
+    {
+        const uint32_t P = 70000;
+        const uint32_t F = 140000; // spans 3 chunks of 65536 faces
+        Result         synth{};
+        synth.attributes.positions = Array<float>(static_cast<size_t>(P) * 3);
+        synth.attributes.texcoords = Array<float>(static_cast<size_t>(P) * 2);
+        for (uint32_t i = 0; i < P; ++i) {
+            synth.attributes.positions[i * 3u + 0u] = static_cast<float>(i) * 0.0125f;
+            synth.attributes.positions[i * 3u + 1u] = static_cast<float>(i & 255u) - 127.5f;
+            synth.attributes.positions[i * 3u + 2u] = static_cast<float>((i >> 8) & 255u) * 0.33333334f;
+            synth.attributes.texcoords[i * 2u + 0u] = static_cast<float>(i & 127u) / 128.0f;
+            synth.attributes.texcoords[i * 2u + 1u] = static_cast<float>((i >> 7) & 127u) / 128.0f;
+        }
+        Material m0{};
+        m0.name = "m0";
+        Material m1{};
+        m1.name = "m1";
+        synth.materials.push_back(m0);
+        synth.materials.push_back(m1);
+
+        Shape sh{};
+        sh.name                     = "huge";
+        sh.mesh.indices             = Array<Index>(static_cast<size_t>(F) * 3);
+        sh.mesh.num_face_vertices   = Array<uint8_t>(F);
+        sh.mesh.material_ids        = Array<int32_t>(F);
+        sh.mesh.smoothing_group_ids = Array<uint32_t>(F);
+        for (uint32_t f = 0; f < F; ++f) {
+            const int v0                    = static_cast<int>(f % P);
+            const int v1                    = static_cast<int>((f + 1u) % P);
+            const int v2                    = static_cast<int>((f + 2u) % P);
+            sh.mesh.indices[f * 3u + 0u]    = Index{ v0, v0, -1 };
+            sh.mesh.indices[f * 3u + 1u]    = Index{ v1, v1, -1 };
+            sh.mesh.indices[f * 3u + 2u]    = Index{ v2, v2, -1 };
+            sh.mesh.num_face_vertices[f]    = 3u;
+            sh.mesh.material_ids[f]         = (f >= 65536u && f < 100000u) ? 1 : 0; // boundary transition right at chunk edge!
+            sh.mesh.smoothing_group_ids[f]  = (f >= 65535u) ? 2u : 1u;
+        }
+        synth.shapes.push_back(std::move(sh));
+
+        std::string  out1;
+        std::string  out4;
+        WriteOptions opts1{};
+        opts1.mtl_filename = "synth.mtl";
+        opts1.max_threads  = 1;
+        WriteOptions opts4{};
+        opts4.mtl_filename = "synth.mtl";
+        opts4.max_threads  = 4;
+
+        REQUIRE(!rapidobj::WriteBuffer(out1, synth, opts1));
+        REQUIRE(!rapidobj::WriteBuffer(out4, synth, opts4));
+        CHECK(out1 == out4);
+
+        // Verify re-parse parity
+        std::string mtl_s;
+        REQUIRE(!rapidobj::WriteMtlBuffer(mtl_s, synth.materials));
+        auto re = rapidobj::ParseBuffer(out4, MaterialLibrary::String(mtl_s));
+        REQUIRE(!re.error);
+        CHECK(PodArraysEqual(re.attributes.positions, synth.attributes.positions));
+        CHECK(PodArraysEqual(re.attributes.texcoords, synth.attributes.texcoords));
+        REQUIRE(re.shapes.size() == 1);
+        CHECK(re.shapes[0].mesh.material_ids == synth.shapes[0].mesh.material_ids);
+        CHECK(re.shapes[0].mesh.smoothing_group_ids == synth.shapes[0].mesh.smoothing_group_ids);
+    }
+}

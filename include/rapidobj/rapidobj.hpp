@@ -27,11 +27,13 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cfloat>
 #include <charconv>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -562,6 +564,21 @@ struct [[nodiscard]] GpuMesh final {
     Error error{};
 };
 
+struct WriteOptions final {
+    bool        write_texcoords = true;
+    bool        write_normals   = true;
+    bool        write_colors    = true;
+    bool        write_smoothing = true;
+    bool        write_materials = true;
+    bool        write_lines     = true;
+    bool        write_points    = true;
+    bool        flip_texcoord_v = false;
+    bool        use_crlf        = false;
+    uint8_t     float_precision = 0; // 0 = shortest exact IEEE-754 round-trip; 1..9 = fixed decimal digits
+    std::string mtl_filename    = {};
+    size_t      max_threads     = 0; // 0 = auto (hardware_concurrency)
+};
+
 inline Result ParseFile(
     const std::filesystem::path& obj_filepath,
     const MaterialLibrary&       mtl_library = MaterialLibrary::Default());
@@ -586,6 +603,36 @@ inline Result ParseBuffer(
 inline bool Triangulate(Result& result);
 
 inline GpuMesh BuildGpuMesh(const Result& result, const GpuMeshOptions& options = GpuMeshOptions{});
+
+inline Error WriteFile(
+    const std::filesystem::path& obj_filepath,
+    const Result&                result,
+    const WriteOptions&          options = WriteOptions{});
+
+inline Error WriteStream(
+    std::ostream&       obj_stream,
+    const Result&       result,
+    const WriteOptions& options = WriteOptions{});
+
+inline Error WriteBuffer(
+    std::string&        out_obj,
+    const Result&       result,
+    const WriteOptions& options = WriteOptions{});
+
+inline Error WriteMtlFile(
+    const std::filesystem::path& mtl_filepath,
+    const Materials&             materials,
+    bool                         use_crlf = false);
+
+inline Error WriteMtlStream(
+    std::ostream&    mtl_stream,
+    const Materials& materials,
+    bool             use_crlf = false);
+
+inline Error WriteMtlBuffer(
+    std::string&     out_mtl,
+    const Materials& materials,
+    bool             use_crlf = false);
 
 } // namespace rapidobj
 
@@ -14650,6 +14697,1048 @@ inline GpuMesh BuildGpuMesh(const Result& result, const GpuMeshOptions& options)
     return gpu;
 }
 
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Wave 5: Fast Parallel Deterministic .obj / .mtl Exporter
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+enum class WriteSinkKind : uint8_t {
+    String,
+    Ostream,
+    File,
+};
+
+struct WriteSink final {
+    WriteSinkKind   kind{ WriteSinkKind::String };
+    std::string*    out_str{};
+    std::ostream*   out_stream{};
+#if defined(_WIN32)
+    HANDLE          win_handle{ INVALID_HANDLE_VALUE };
+#else
+    int             fd{ -1 };
+#endif
+    std::error_code error{};
+};
+
+inline bool WriteSinkBytes(WriteSink* sink, const char* data, size_t size)
+{
+    if (size == 0 || sink->error) {
+        return !sink->error;
+    }
+    switch (sink->kind) {
+    case WriteSinkKind::String:
+        sink->out_str->append(data, size);
+        return true;
+    case WriteSinkKind::Ostream:
+        sink->out_stream->write(data, static_cast<std::streamsize>(size));
+        if (!(*sink->out_stream)) {
+            sink->error = std::make_error_code(std::errc::io_error);
+            return false;
+        }
+        return true;
+    case WriteSinkKind::File: {
+#if defined(_WIN32)
+        size_t rem = size;
+        while (rem > 0) {
+            const DWORD chunk   = static_cast<DWORD>(std::min<size_t>(rem, size_t(1u) << 30));
+            DWORD       written = 0;
+            if (!::WriteFile(sink->win_handle, data, chunk, &written, nullptr) || written == 0) {
+                sink->error = std::error_code(static_cast<int>(::GetLastError()), std::system_category());
+                return false;
+            }
+            data += written;
+            rem -= static_cast<size_t>(written);
+        }
+        return true;
+#else
+        size_t rem = size;
+        while (rem > 0) {
+            const ssize_t n = ::write(sink->fd, data, rem);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                sink->error = std::error_code(errno, std::generic_category());
+                return false;
+            }
+            data += static_cast<size_t>(n);
+            rem -= static_cast<size_t>(n);
+        }
+        return true;
+#endif
+    }
+    }
+    return false;
+}
+
+inline char* EnsureWriteCap(std::vector<char>& buf, char* ptr, size_t need)
+{
+    const size_t used = static_cast<size_t>(ptr - buf.data());
+    if (RAPIDOBJ_UNLIKELY(used + need > buf.size())) {
+        size_t next_sz = buf.size() * 2u;
+        if (next_sz < used + need) {
+            next_sz = used + need + 4096u;
+        }
+        buf.resize(next_sz);
+        return buf.data() + used;
+    }
+    return ptr;
+}
+
+inline char* WriteUInt64Fast(char* p, uint64_t v) noexcept
+{
+    static constexpr char kDigitPairs[201] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+
+    if (v < 10u) {
+        *p++ = static_cast<char>('0' + v);
+        return p;
+    }
+    if (v < 100u) {
+        std::memcpy(p, kDigitPairs + v * 2u, 2);
+        return p + 2;
+    }
+    char  tmp[24];
+    char* t = tmp + sizeof(tmp);
+    while (v >= 100u) {
+        const uint64_t q = v / 100u;
+        const uint32_t r = static_cast<uint32_t>(v - q * 100u);
+        v                = q;
+        t -= 2;
+        std::memcpy(t, kDigitPairs + r * 2u, 2);
+    }
+    if (v < 10u) {
+        *--t = static_cast<char>('0' + v);
+    } else {
+        t -= 2;
+        std::memcpy(t, kDigitPairs + v * 2u, 2);
+    }
+    const size_t len = static_cast<size_t>((tmp + sizeof(tmp)) - t);
+    std::memcpy(p, t, len);
+    return p + len;
+}
+
+inline char* WriteUInt32Fast(char* p, uint32_t v) noexcept
+{
+    static constexpr char kDigitPairs[201] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+
+    if (v < 10u) {
+        *p++ = static_cast<char>('0' + v);
+        return p;
+    }
+    if (v < 100u) {
+        std::memcpy(p, kDigitPairs + v * 2u, 2);
+        return p + 2;
+    }
+    char  tmp[16];
+    char* t = tmp + sizeof(tmp);
+    while (v >= 100u) {
+        const uint32_t q = v / 100u;
+        const uint32_t r = v - q * 100u;
+        v                = q;
+        t -= 2;
+        std::memcpy(t, kDigitPairs + r * 2u, 2);
+    }
+    if (v < 10u) {
+        *--t = static_cast<char>('0' + v);
+    } else {
+        t -= 2;
+        std::memcpy(t, kDigitPairs + v * 2u, 2);
+    }
+    const size_t len = static_cast<size_t>((tmp + sizeof(tmp)) - t);
+    std::memcpy(p, t, len);
+    return p + len;
+}
+
+inline char* WriteInt32Fast(char* p, int32_t v) noexcept
+{
+    if (v < 0) {
+        *p++ = '-';
+        return WriteUInt32Fast(p, static_cast<uint32_t>(-static_cast<int64_t>(v)));
+    }
+    return WriteUInt32Fast(p, static_cast<uint32_t>(v));
+}
+
+inline char* WriteFloatFast(char* p, float val, uint8_t precision) noexcept
+{
+    if (!std::isfinite(val) || val == 0.0f) {
+        *p++ = '0';
+        return p;
+    }
+
+    if (precision > 0u) {
+        const uint8_t prec = (precision > 9u) ? uint8_t(9u) : precision;
+        const bool    neg  = val < 0.0f;
+        const float   aval = neg ? -val : val;
+        if (aval < 1e9f) {
+            static constexpr double   kPow10D[10] = { 1.0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9 };
+            static constexpr uint64_t kPow10U[10] = { 1ULL,       10ULL,       100ULL,      1000ULL,     10000ULL,
+                                                      100000ULL,  1000000ULL,  10000000ULL, 100000000ULL, 1000000000ULL };
+            const uint64_t scale  = kPow10U[prec];
+            const uint64_t scaled = static_cast<uint64_t>(static_cast<double>(aval) * kPow10D[prec] + 0.5);
+            if (scaled == 0ULL) {
+                *p++ = '0';
+                return p;
+            }
+            if (neg) {
+                *p++ = '-';
+            }
+            const uint64_t ipart = scaled / scale;
+            uint64_t       fpart = scaled - ipart * scale;
+            p                    = WriteUInt64Fast(p, ipart);
+            if (fpart != 0ULL) {
+                *p++ = '.';
+                char fbuf[10];
+                for (int i = static_cast<int>(prec) - 1; i >= 0; --i) {
+                    const uint64_t q = fpart / 10ULL;
+                    fbuf[i]          = static_cast<char>('0' + (fpart - q * 10ULL));
+                    fpart            = q;
+                }
+                int flen = static_cast<int>(prec);
+                while (flen > 0 && fbuf[flen - 1] == '0') {
+                    --flen;
+                }
+                std::memcpy(p, fbuf, static_cast<size_t>(flen));
+                p += flen;
+            }
+            return p;
+        }
+    }
+
+    // Fast exact small-integer check (covers 0, +/-1, integer coordinates/normals/UVs)
+    if (val >= -16777216.0f && val <= 16777216.0f) {
+        const int32_t iv = static_cast<int32_t>(val);
+        if (static_cast<float>(iv) == val) {
+            return WriteInt32Fast(p, iv);
+        }
+    }
+
+#if (defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L) || (defined(_MSC_VER) && _MSC_VER >= 1924) || \
+    (defined(__APPLE__) && defined(__clang__) && __clang_major__ >= 15)
+    auto [end_ptr, ec] = std::to_chars(p, p + 32, val);
+    if (ec == std::errc()) {
+        return end_ptr;
+    }
+#endif
+    const int n = std::snprintf(p, 32, "%.9g", static_cast<double>(val));
+    return p + (n > 0 ? n : 0);
+}
+
+inline char* WriteEolFast(char* p, bool use_crlf) noexcept
+{
+    if (use_crlf) {
+        p[0] = '\r';
+        p[1] = '\n';
+        return p + 2;
+    }
+    *p++ = '\n';
+    return p;
+}
+
+inline char* WriteStrFast(char* p, const char* s, size_t len) noexcept
+{
+    std::memcpy(p, s, len);
+    return p + len;
+}
+
+inline char* WriteFaceIndexTupleFast(char* p, const Index& idx, bool write_vt, bool write_vn) noexcept
+{
+    p                   = WriteUInt32Fast(p, static_cast<uint32_t>(idx.position_index + 1));
+    const bool has_t    = write_vt && (idx.texcoord_index >= 0);
+    const bool has_n    = write_vn && (idx.normal_index >= 0);
+    if (has_t) {
+        *p++ = '/';
+        p    = WriteUInt32Fast(p, static_cast<uint32_t>(idx.texcoord_index + 1));
+        if (has_n) {
+            *p++ = '/';
+            p    = WriteUInt32Fast(p, static_cast<uint32_t>(idx.normal_index + 1));
+        }
+    } else if (has_n) {
+        p[0] = '/';
+        p[1] = '/';
+        p    = WriteUInt32Fast(p + 2, static_cast<uint32_t>(idx.normal_index + 1));
+    }
+    return p;
+}
+
+static constexpr size_t kWriteChunkItems = 65536u;
+
+enum class WriteBatchKind : uint8_t {
+    Positions,
+    Texcoords,
+    Normals,
+    Faces,
+};
+
+struct WriteBatchCtx final {
+    WriteBatchKind             kind{ WriteBatchKind::Positions };
+    const float*               attr_data{};
+    const float*               color_data{};
+    const Mesh*                mesh{};
+    const Materials*           materials{};
+    const std::vector<size_t>* face_chunk_idx_off{};
+    size_t                     total_items{};
+    size_t                     batch_base_chunk{};
+    int32_t                    shape_init_mat{ -2 };
+    uint32_t                   shape_init_sm{ 0xFFFFFFFFu };
+    bool                       is_all_tris{};
+    bool                       write_vt{};
+    bool                       write_vn{};
+    bool                       write_mat{};
+    bool                       write_sm{};
+    bool                       flip_v{};
+    bool                       use_crlf{};
+    uint8_t                    precision{};
+    std::vector<char>*         worker_bufs{};
+    size_t*                    worker_lens{};
+};
+
+inline void WriteBatchWorker(void* raw_ctx, size_t worker_id)
+{
+    auto*        ctx       = static_cast<WriteBatchCtx*>(raw_ctx);
+    const size_t chunk_idx = ctx->batch_base_chunk + worker_id;
+    const size_t begin     = chunk_idx * kWriteChunkItems;
+    if (begin >= ctx->total_items) {
+        ctx->worker_lens[worker_id] = 0;
+        return;
+    }
+    const size_t       end  = std::min<size_t>(begin + kWriteChunkItems, ctx->total_items);
+    std::vector<char>& buf  = ctx->worker_bufs[worker_id];
+    const bool         crlf = ctx->use_crlf;
+    const uint8_t      prec = ctx->precision;
+    char*              p    = buf.data();
+
+    switch (ctx->kind) {
+    case WriteBatchKind::Positions: {
+        const float* pos = ctx->attr_data + begin * 3u;
+        const float* col = (ctx->color_data != nullptr) ? (ctx->color_data + begin * 3u) : nullptr;
+        if (col != nullptr) {
+            for (size_t i = begin; i < end; ++i) {
+                p    = EnsureWriteCap(buf, p, 240u);
+                p[0] = 'v';
+                p[1] = ' ';
+                p    = WriteFloatFast(p + 2, pos[0], prec);
+                *p++ = ' ';
+                p    = WriteFloatFast(p, pos[1], prec);
+                *p++ = ' ';
+                p    = WriteFloatFast(p, pos[2], prec);
+                *p++ = ' ';
+                p    = WriteFloatFast(p, col[0], prec);
+                *p++ = ' ';
+                p    = WriteFloatFast(p, col[1], prec);
+                *p++ = ' ';
+                p    = WriteFloatFast(p, col[2], prec);
+                p    = WriteEolFast(p, crlf);
+                pos += 3;
+                col += 3;
+            }
+        } else {
+            for (size_t i = begin; i < end; ++i) {
+                p    = EnsureWriteCap(buf, p, 128u);
+                p[0] = 'v';
+                p[1] = ' ';
+                p    = WriteFloatFast(p + 2, pos[0], prec);
+                *p++ = ' ';
+                p    = WriteFloatFast(p, pos[1], prec);
+                *p++ = ' ';
+                p    = WriteFloatFast(p, pos[2], prec);
+                p    = WriteEolFast(p, crlf);
+                pos += 3;
+            }
+        }
+        break;
+    }
+    case WriteBatchKind::Texcoords: {
+        const float* tc     = ctx->attr_data + begin * 2u;
+        const bool   flip_v = ctx->flip_v;
+        for (size_t i = begin; i < end; ++i) {
+            p         = EnsureWriteCap(buf, p, 96u);
+            p[0]      = 'v';
+            p[1]      = 't';
+            p[2]      = ' ';
+            p         = WriteFloatFast(p + 3, tc[0], prec);
+            *p++      = ' ';
+            const float tv = flip_v ? (1.0f - tc[1]) : tc[1];
+            p         = WriteFloatFast(p, tv, prec);
+            p         = WriteEolFast(p, crlf);
+            tc += 2;
+        }
+        break;
+    }
+    case WriteBatchKind::Normals: {
+        const float* vn = ctx->attr_data + begin * 3u;
+        for (size_t i = begin; i < end; ++i) {
+            p    = EnsureWriteCap(buf, p, 128u);
+            p[0] = 'v';
+            p[1] = 'n';
+            p[2] = ' ';
+            p    = WriteFloatFast(p + 3, vn[0], prec);
+            *p++ = ' ';
+            p    = WriteFloatFast(p, vn[1], prec);
+            *p++ = ' ';
+            p    = WriteFloatFast(p, vn[2], prec);
+            p    = WriteEolFast(p, crlf);
+            vn += 3;
+        }
+        break;
+    }
+    case WriteBatchKind::Faces: {
+        const Mesh&     mesh     = *ctx->mesh;
+        const uint8_t*  nfv      = mesh.num_face_vertices.data();
+        const int32_t*  mats     = (ctx->write_mat && !mesh.material_ids.empty()) ? mesh.material_ids.data() : nullptr;
+        const uint32_t* sms      = (ctx->write_sm && !mesh.smoothing_group_ids.empty()) ? mesh.smoothing_group_ids.data() : nullptr;
+        const bool      w_vt     = ctx->write_vt;
+        const bool      w_vn     = ctx->write_vn;
+        const size_t    mat_cnt  = ctx->materials ? ctx->materials->size() : size_t(0);
+        size_t          idx_pos  = ctx->is_all_tris ? (begin * 3u) : (*ctx->face_chunk_idx_off)[chunk_idx];
+        const Index*    indices  = mesh.indices.data();
+
+        int32_t  cur_mat = (begin == 0) ? ctx->shape_init_mat : (mats != nullptr ? mats[begin - 1] : -2);
+        uint32_t cur_sm  = (begin == 0) ? ctx->shape_init_sm : (sms != nullptr ? sms[begin - 1] : 0xFFFFFFFFu);
+
+        for (size_t f = begin; f < end; ++f) {
+            if (mats != nullptr) {
+                const int32_t m = mats[f];
+                if (m != cur_mat) {
+                    cur_mat = m;
+                    if (m >= 0 && static_cast<size_t>(m) < mat_cnt) {
+                        const std::string& mname = (*ctx->materials)[static_cast<size_t>(m)].name;
+                        p                        = EnsureWriteCap(buf, p, mname.size() + 16u);
+                        p                        = WriteStrFast(p, "usemtl ", 7u);
+                        p                        = WriteStrFast(p, mname.data(), mname.size());
+                        p                        = WriteEolFast(p, crlf);
+                    }
+                }
+            }
+            if (sms != nullptr) {
+                const uint32_t s = sms[f];
+                if (s != cur_sm) {
+                    cur_sm = s;
+                    p      = EnsureWriteCap(buf, p, 24u);
+                    if (s == 0u) {
+                        p = WriteStrFast(p, "s off", 5u);
+                    } else {
+                        p[0] = 's';
+                        p[1] = ' ';
+                        p    = WriteUInt32Fast(p + 2, s);
+                    }
+                    p = WriteEolFast(p, crlf);
+                }
+            }
+
+            if (ctx->is_all_tris) {
+                p    = EnsureWriteCap(buf, p, 128u);
+                p[0] = 'f';
+                p[1] = ' ';
+                p    = WriteFaceIndexTupleFast(p + 2, indices[idx_pos + 0u], w_vt, w_vn);
+                *p++ = ' ';
+                p    = WriteFaceIndexTupleFast(p, indices[idx_pos + 1u], w_vt, w_vn);
+                *p++ = ' ';
+                p    = WriteFaceIndexTupleFast(p, indices[idx_pos + 2u], w_vt, w_vn);
+                p    = WriteEolFast(p, crlf);
+                idx_pos += 3u;
+            } else {
+                const uint32_t fv = nfv[f];
+                p                 = EnsureWriteCap(buf, p, static_cast<size_t>(fv) * 36u + 8u);
+                *p++              = 'f';
+                for (uint32_t k = 0; k < fv; ++k) {
+                    *p++ = ' ';
+                    p    = WriteFaceIndexTupleFast(p, indices[idx_pos + k], w_vt, w_vn);
+                }
+                p = WriteEolFast(p, crlf);
+                idx_pos += fv;
+            }
+        }
+        break;
+    }
+    }
+
+    ctx->worker_lens[worker_id] = static_cast<size_t>(p - buf.data());
+}
+
+inline bool FlushParallelBatchSection(
+    WriteSink*                  sink,
+    WriteBatchCtx&              ctx,
+    size_t                      max_workers,
+    std::vector<std::vector<char>>& worker_bufs,
+    std::vector<size_t>&        worker_lens)
+{
+    if (ctx.total_items == 0) {
+        return true;
+    }
+    const size_t total_chunks = (ctx.total_items + kWriteChunkItems - 1u) / kWriteChunkItems;
+    const size_t workers      = std::min<size_t>(max_workers, total_chunks);
+    ctx.worker_bufs           = worker_bufs.data();
+    ctx.worker_lens           = worker_lens.data();
+
+    for (size_t base_chunk = 0; base_chunk < total_chunks; base_chunk += workers) {
+        const size_t active = std::min<size_t>(workers, total_chunks - base_chunk);
+        ctx.batch_base_chunk = base_chunk;
+        RunGpuWorkers(active, WriteBatchWorker, &ctx);
+        for (size_t w = 0; w < active; ++w) {
+            if (!WriteSinkBytes(sink, worker_bufs[w].data(), worker_lens[w])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline void AppendMtlFloat3(std::string& out, const char* tag, const Float3& v, bool crlf)
+{
+    char  buf[128];
+    char* p = buf;
+    const size_t tlen = std::strlen(tag);
+    p       = WriteStrFast(p, tag, tlen);
+    *p++    = ' ';
+    p       = WriteFloatFast(p, v[0], 0);
+    *p++    = ' ';
+    p       = WriteFloatFast(p, v[1], 0);
+    *p++    = ' ';
+    p       = WriteFloatFast(p, v[2], 0);
+    p       = WriteEolFast(p, crlf);
+    out.append(buf, static_cast<size_t>(p - buf));
+}
+
+inline void AppendMtlFloat(std::string& out, const char* tag, float v, bool crlf)
+{
+    char  buf[64];
+    char* p = buf;
+    const size_t tlen = std::strlen(tag);
+    p       = WriteStrFast(p, tag, tlen);
+    *p++    = ' ';
+    p       = WriteFloatFast(p, v, 0);
+    p       = WriteEolFast(p, crlf);
+    out.append(buf, static_cast<size_t>(p - buf));
+}
+
+inline void AppendMtlTextureLine(
+    std::string&         out,
+    const char*          tag,
+    const std::string&   texname,
+    const TextureOption& opt,
+    bool                 crlf)
+{
+    if (texname.empty()) {
+        return;
+    }
+    char  buf[512];
+    char* p = buf;
+    out.append(tag);
+    if (!opt.blendu) {
+        out.append(" -blendu off");
+    }
+    if (!opt.blendv) {
+        out.append(" -blendv off");
+    }
+    if (opt.clamp) {
+        out.append(" -clamp on");
+    }
+    if (opt.sharpness != 1.0f) {
+        p    = WriteStrFast(buf, " -boost ", 8u);
+        p    = WriteFloatFast(p, opt.sharpness, 0);
+        out.append(buf, static_cast<size_t>(p - buf));
+    }
+    if (opt.brightness != 0.0f || opt.contrast != 1.0f) {
+        p    = WriteStrFast(buf, " -mm ", 5u);
+        p    = WriteFloatFast(p, opt.brightness, 0);
+        *p++ = ' ';
+        p    = WriteFloatFast(p, opt.contrast, 0);
+        out.append(buf, static_cast<size_t>(p - buf));
+    }
+    if (opt.origin_offset[0] != 0.0f || opt.origin_offset[1] != 0.0f || opt.origin_offset[2] != 0.0f) {
+        p    = WriteStrFast(buf, " -o ", 4u);
+        p    = WriteFloatFast(p, opt.origin_offset[0], 0);
+        *p++ = ' ';
+        p    = WriteFloatFast(p, opt.origin_offset[1], 0);
+        *p++ = ' ';
+        p    = WriteFloatFast(p, opt.origin_offset[2], 0);
+        out.append(buf, static_cast<size_t>(p - buf));
+    }
+    if (opt.scale[0] != 1.0f || opt.scale[1] != 1.0f || opt.scale[2] != 1.0f) {
+        p    = WriteStrFast(buf, " -s ", 4u);
+        p    = WriteFloatFast(p, opt.scale[0], 0);
+        *p++ = ' ';
+        p    = WriteFloatFast(p, opt.scale[1], 0);
+        *p++ = ' ';
+        p    = WriteFloatFast(p, opt.scale[2], 0);
+        out.append(buf, static_cast<size_t>(p - buf));
+    }
+    if (opt.turbulence[0] != 0.0f || opt.turbulence[1] != 0.0f || opt.turbulence[2] != 0.0f) {
+        p    = WriteStrFast(buf, " -t ", 4u);
+        p    = WriteFloatFast(p, opt.turbulence[0], 0);
+        *p++ = ' ';
+        p    = WriteFloatFast(p, opt.turbulence[1], 0);
+        *p++ = ' ';
+        p    = WriteFloatFast(p, opt.turbulence[2], 0);
+        out.append(buf, static_cast<size_t>(p - buf));
+    }
+    if (opt.texture_resolution >= 0) {
+        p = WriteStrFast(buf, " -texres ", 9u);
+        p = WriteInt32Fast(p, opt.texture_resolution);
+        out.append(buf, static_cast<size_t>(p - buf));
+    }
+    if (opt.bump_multiplier != 1.0f) {
+        p = WriteStrFast(buf, " -bm ", 5u);
+        p = WriteFloatFast(p, opt.bump_multiplier, 0);
+        out.append(buf, static_cast<size_t>(p - buf));
+    }
+    if (opt.imfchan != 'm') {
+        out.append(" -imfchan ");
+        out.push_back(opt.imfchan);
+    }
+    if (opt.type != TextureType::None) {
+        out.append(" -type ");
+        switch (opt.type) {
+        case TextureType::Sphere: out.append("sphere"); break;
+        case TextureType::CubeTop: out.append("cube_top"); break;
+        case TextureType::CubeBottom: out.append("cube_bottom"); break;
+        case TextureType::CubeFront: out.append("cube_front"); break;
+        case TextureType::CubeBack: out.append("cube_back"); break;
+        case TextureType::CubeLeft: out.append("cube_left"); break;
+        case TextureType::CubeRight: out.append("cube_right"); break;
+        case TextureType::None: break;
+        }
+    }
+    out.push_back(' ');
+    out.append(texname);
+    if (crlf) {
+        out.push_back('\r');
+    }
+    out.push_back('\n');
+}
+
+inline void FormatMaterialsToString(std::string& out, const Materials& materials, bool use_crlf)
+{
+    out.reserve(out.size() + materials.size() * 256u);
+    const char* const eol     = use_crlf ? "\r\n" : "\n";
+    const size_t      eol_len = use_crlf ? 2u : 1u;
+
+    for (size_t i = 0; i < materials.size(); ++i) {
+        const Material& m = materials[i];
+        if (i > 0) {
+            out.append(eol, eol_len);
+        }
+        out.append("newmtl ");
+        out.append(m.name);
+        out.append(eol, eol_len);
+
+        AppendMtlFloat3(out, "Ka", m.ambient, use_crlf);
+        AppendMtlFloat3(out, "Kd", m.diffuse, use_crlf);
+        AppendMtlFloat3(out, "Ks", m.specular, use_crlf);
+        if (m.transmittance[0] != 0.0f || m.transmittance[1] != 0.0f || m.transmittance[2] != 0.0f) {
+            AppendMtlFloat3(out, "Kt", m.transmittance, use_crlf);
+        }
+        if (m.emission[0] != 0.0f || m.emission[1] != 0.0f || m.emission[2] != 0.0f) {
+            AppendMtlFloat3(out, "Ke", m.emission, use_crlf);
+        }
+        AppendMtlFloat(out, "Ns", m.shininess, use_crlf);
+        AppendMtlFloat(out, "Ni", m.ior, use_crlf);
+        AppendMtlFloat(out, "d", m.dissolve, use_crlf);
+        {
+            char  ibuf[32];
+            char* ip = WriteStrFast(ibuf, "illum ", 6u);
+            ip       = WriteInt32Fast(ip, m.illum);
+            ip       = WriteEolFast(ip, use_crlf);
+            out.append(ibuf, static_cast<size_t>(ip - ibuf));
+        }
+
+        if (m.roughness != 0.0f) AppendMtlFloat(out, "Pr", m.roughness, use_crlf);
+        if (m.metallic != 0.0f) AppendMtlFloat(out, "Pm", m.metallic, use_crlf);
+        if (m.sheen != 0.0f) AppendMtlFloat(out, "Ps", m.sheen, use_crlf);
+        if (m.clearcoat_thickness != 0.0f) AppendMtlFloat(out, "Pc", m.clearcoat_thickness, use_crlf);
+        if (m.clearcoat_roughness != 0.0f) AppendMtlFloat(out, "Pcr", m.clearcoat_roughness, use_crlf);
+        if (m.anisotropy != 0.0f) AppendMtlFloat(out, "aniso", m.anisotropy, use_crlf);
+        if (m.anisotropy_rotation != 0.0f) AppendMtlFloat(out, "anisor", m.anisotropy_rotation, use_crlf);
+
+        AppendMtlTextureLine(out, "map_Ka", m.ambient_texname, m.ambient_texopt, use_crlf);
+        AppendMtlTextureLine(out, "map_Kd", m.diffuse_texname, m.diffuse_texopt, use_crlf);
+        AppendMtlTextureLine(out, "map_Ks", m.specular_texname, m.specular_texopt, use_crlf);
+        AppendMtlTextureLine(out, "map_Ns", m.specular_highlight_texname, m.specular_highlight_texopt, use_crlf);
+        AppendMtlTextureLine(out, "map_bump", m.bump_texname, m.bump_texopt, use_crlf);
+        AppendMtlTextureLine(out, "disp", m.displacement_texname, m.displacement_texopt, use_crlf);
+        AppendMtlTextureLine(out, "map_d", m.alpha_texname, m.alpha_texopt, use_crlf);
+        AppendMtlTextureLine(out, "refl", m.reflection_texname, m.reflection_texopt, use_crlf);
+        AppendMtlTextureLine(out, "map_Pr", m.roughness_texname, m.roughness_texopt, use_crlf);
+        AppendMtlTextureLine(out, "map_Pm", m.metallic_texname, m.metallic_texopt, use_crlf);
+        AppendMtlTextureLine(out, "map_Ps", m.sheen_texname, m.sheen_texopt, use_crlf);
+        AppendMtlTextureLine(out, "map_Ke", m.emissive_texname, m.emissive_texopt, use_crlf);
+        AppendMtlTextureLine(out, "norm", m.normal_texname, m.normal_texopt, use_crlf);
+    }
+}
+
+inline Error WriteMtlToSink(WriteSink* sink, const Materials& materials, bool use_crlf)
+{
+    std::string mtl_text;
+    FormatMaterialsToString(mtl_text, materials, use_crlf);
+    WriteSinkBytes(sink, mtl_text.data(), mtl_text.size());
+    return Error{ sink->error };
+}
+
+inline Error WriteObjToSink(
+    WriteSink*          sink,
+    const Result&       result,
+    const WriteOptions& options,
+    std::string_view    mtllib_name)
+{
+    if (result.error) {
+        return result.error;
+    }
+
+    const size_t pos_count   = result.attributes.positions.size() / 3u;
+    const size_t vt_count    = options.write_texcoords ? (result.attributes.texcoords.size() / 2u) : size_t(0);
+    const size_t vn_count    = options.write_normals ? (result.attributes.normals.size() / 3u) : size_t(0);
+    const bool   has_colors  = options.write_colors && (result.attributes.colors.size() == pos_count * 3u) && (pos_count > 0);
+    const bool   write_vt    = vt_count > 0;
+    const bool   write_vn    = vn_count > 0;
+    const bool   write_mat   = options.write_materials && !result.materials.empty();
+    const bool   use_crlf    = options.use_crlf;
+    const char*  eol         = use_crlf ? "\r\n" : "\n";
+    const size_t eol_len     = use_crlf ? 2u : 1u;
+
+    // Emit mtllib header if requested
+    if (write_mat && !mtllib_name.empty()) {
+        std::string hdr;
+        hdr.reserve(mtllib_name.size() + 10u);
+        hdr.append("mtllib ");
+        hdr.append(mtllib_name.data(), mtllib_name.size());
+        hdr.append(eol, eol_len);
+        if (!WriteSinkBytes(sink, hdr.data(), hdr.size())) {
+            return Error{ sink->error };
+        }
+    }
+
+    // Pre-size worker scratch buffers once (bounded O(W) memory: ~3 MiB per active worker)
+    size_t max_section = std::max<size_t>({ pos_count, vt_count, vn_count });
+    for (size_t si = 0; si < result.shapes.size(); ++si) {
+        const size_t nf = result.shapes[si].mesh.num_face_vertices.size();
+        if (nf > max_section) {
+            max_section = nf;
+        }
+    }
+    const size_t hw_all      = GetHardwareConcurrency();
+    const size_t max_threads = options.max_threads ? std::min<size_t>(hw_all, options.max_threads) : hw_all;
+    const size_t max_chunks  = (max_section + kWriteChunkItems - 1u) / kWriteChunkItems;
+    const size_t max_workers = std::max<size_t>(1u, std::min<size_t>(max_threads, max_chunks));
+
+    std::vector<std::vector<char>> worker_bufs(max_workers);
+    std::vector<size_t>            worker_lens(max_workers, 0u);
+    const size_t                   init_buf_bytes =
+        std::min<size_t>(std::max<size_t>(max_section, size_t(1024)), kWriteChunkItems) * 64u + 4096u;
+    for (size_t w = 0; w < max_workers; ++w) {
+        worker_bufs[w].resize(init_buf_bytes);
+    }
+
+    // 1. Positions (+ optional vertex colors)
+    if (pos_count > 0) {
+        WriteBatchCtx ctx{};
+        ctx.kind        = WriteBatchKind::Positions;
+        ctx.attr_data   = result.attributes.positions.data();
+        ctx.color_data  = has_colors ? result.attributes.colors.data() : nullptr;
+        ctx.total_items = pos_count;
+        ctx.use_crlf    = use_crlf;
+        ctx.precision   = options.float_precision;
+        if (!FlushParallelBatchSection(sink, ctx, max_workers, worker_bufs, worker_lens)) {
+            return Error{ sink->error };
+        }
+    }
+
+    // 2. Texcoords
+    if (vt_count > 0) {
+        WriteBatchCtx ctx{};
+        ctx.kind        = WriteBatchKind::Texcoords;
+        ctx.attr_data   = result.attributes.texcoords.data();
+        ctx.total_items = vt_count;
+        ctx.flip_v      = options.flip_texcoord_v;
+        ctx.use_crlf    = use_crlf;
+        ctx.precision   = options.float_precision;
+        if (!FlushParallelBatchSection(sink, ctx, max_workers, worker_bufs, worker_lens)) {
+            return Error{ sink->error };
+        }
+    }
+
+    // 3. Normals
+    if (vn_count > 0) {
+        WriteBatchCtx ctx{};
+        ctx.kind        = WriteBatchKind::Normals;
+        ctx.attr_data   = result.attributes.normals.data();
+        ctx.total_items = vn_count;
+        ctx.use_crlf    = use_crlf;
+        ctx.precision   = options.float_precision;
+        if (!FlushParallelBatchSection(sink, ctx, max_workers, worker_bufs, worker_lens)) {
+            return Error{ sink->error };
+        }
+    }
+
+    // 4. Shapes (o, f, l, p) carrying global active material & smoothing state across shapes
+    int32_t  active_mat = -2;
+    uint32_t active_sm  = 0xFFFFFFFFu;
+    std::vector<size_t> face_chunk_idx_off;
+
+    for (size_t si = 0; si < result.shapes.size(); ++si) {
+        const Shape& shape     = result.shapes[si];
+        const bool   has_faces = !shape.mesh.num_face_vertices.empty();
+        const bool   has_lines = options.write_lines && !shape.lines.num_line_vertices.empty();
+        const bool   has_pts   = options.write_points && !shape.points.indices.empty();
+        if (!has_faces && !has_lines && !has_pts) {
+            continue;
+        }
+
+        if (!shape.name.empty() || si > 0) {
+            std::string sh_hdr;
+            sh_hdr.reserve(shape.name.size() + 6u);
+            sh_hdr.append("o ");
+            sh_hdr.append(shape.name);
+            sh_hdr.append(eol, eol_len);
+            if (!WriteSinkBytes(sink, sh_hdr.data(), sh_hdr.size())) {
+                return Error{ sink->error };
+            }
+        }
+
+        if (has_faces) {
+            const size_t num_faces = shape.mesh.num_face_vertices.size();
+            const bool   all_tris  = IsAllTrianglesFast(shape.mesh.num_face_vertices.data(), num_faces);
+            face_chunk_idx_off.clear();
+            if (!all_tris) {
+                const size_t nchunks = (num_faces + kWriteChunkItems - 1u) / kWriteChunkItems;
+                face_chunk_idx_off.resize(nchunks);
+                size_t running_idx = 0;
+                const uint8_t* nfv = shape.mesh.num_face_vertices.data();
+                for (size_t c = 0; c < nchunks; ++c) {
+                    face_chunk_idx_off[c] = running_idx;
+                    const size_t f_end    = std::min<size_t>((c + 1u) * kWriteChunkItems, num_faces);
+                    for (size_t f = c * kWriteChunkItems; f < f_end; ++f) {
+                        running_idx += nfv[f];
+                    }
+                }
+            }
+
+            WriteBatchCtx ctx{};
+            ctx.kind               = WriteBatchKind::Faces;
+            ctx.mesh               = &shape.mesh;
+            ctx.materials          = &result.materials;
+            ctx.face_chunk_idx_off = &face_chunk_idx_off;
+            ctx.total_items        = num_faces;
+            ctx.shape_init_mat     = active_mat;
+            ctx.shape_init_sm      = active_sm;
+            ctx.is_all_tris        = all_tris;
+            ctx.write_vt           = write_vt;
+            ctx.write_vn           = write_vn;
+            ctx.write_mat          = write_mat;
+            ctx.write_sm           = options.write_smoothing;
+            ctx.use_crlf           = use_crlf;
+            if (!FlushParallelBatchSection(sink, ctx, max_workers, worker_bufs, worker_lens)) {
+                return Error{ sink->error };
+            }
+
+            if (write_mat && !shape.mesh.material_ids.empty()) {
+                active_mat = shape.mesh.material_ids[num_faces - 1u];
+            }
+            if (options.write_smoothing && !shape.mesh.smoothing_group_ids.empty()) {
+                active_sm = shape.mesh.smoothing_group_ids[num_faces - 1u];
+            }
+        }
+
+        if (has_lines) {
+            std::vector<char>& buf = worker_bufs[0];
+            char*              p   = buf.data();
+            size_t             off = 0;
+            const Index*       idx = shape.lines.indices.data();
+            const int32_t*     seg = shape.lines.num_line_vertices.data();
+            for (size_t li = 0; li < shape.lines.num_line_vertices.size(); ++li) {
+                const int32_t nv = seg[li];
+                if (nv <= 0) {
+                    continue;
+                }
+                p    = EnsureWriteCap(buf, p, static_cast<size_t>(nv) * 24u + 8u);
+                *p++ = 'l';
+                for (int32_t k = 0; k < nv; ++k) {
+                    *p++             = ' ';
+                    const Index& cur = idx[off + static_cast<size_t>(k)];
+                    p                = WriteUInt32Fast(p, static_cast<uint32_t>(cur.position_index + 1));
+                    if (write_vt && cur.texcoord_index >= 0) {
+                        *p++ = '/';
+                        p    = WriteUInt32Fast(p, static_cast<uint32_t>(cur.texcoord_index + 1));
+                    }
+                }
+                p = WriteEolFast(p, use_crlf);
+                off += static_cast<size_t>(nv);
+                if (static_cast<size_t>(p - buf.data()) >= 2u * 1024u * 1024u) {
+                    if (!WriteSinkBytes(sink, buf.data(), static_cast<size_t>(p - buf.data()))) {
+                        return Error{ sink->error };
+                    }
+                    p = buf.data();
+                }
+            }
+            if (p > buf.data()) {
+                if (!WriteSinkBytes(sink, buf.data(), static_cast<size_t>(p - buf.data()))) {
+                    return Error{ sink->error };
+                }
+            }
+        }
+
+        if (has_pts) {
+            std::vector<char>& buf = worker_bufs[0];
+            char*              p   = buf.data();
+            const Index*       idx = shape.points.indices.data();
+            const size_t       np  = shape.points.indices.size();
+            for (size_t pi = 0; pi < np; ++pi) {
+                p    = EnsureWriteCap(buf, p, 32u);
+                p[0] = 'p';
+                p[1] = ' ';
+                p    = WriteUInt32Fast(p + 2, static_cast<uint32_t>(idx[pi].position_index + 1));
+                p    = WriteEolFast(p, use_crlf);
+                if (static_cast<size_t>(p - buf.data()) >= 2u * 1024u * 1024u) {
+                    if (!WriteSinkBytes(sink, buf.data(), static_cast<size_t>(p - buf.data()))) {
+                        return Error{ sink->error };
+                    }
+                    p = buf.data();
+                }
+            }
+            if (p > buf.data()) {
+                if (!WriteSinkBytes(sink, buf.data(), static_cast<size_t>(p - buf.data()))) {
+                    return Error{ sink->error };
+                }
+            }
+        }
+    }
+
+    return Error{ sink->error };
+}
+
+inline Error OpenWriteSinkFile(WriteSink* sink, const std::filesystem::path& filepath)
+{
+    if (filepath.empty()) {
+        return Error{ std::make_error_code(std::errc::invalid_argument) };
+    }
+    sink->kind = WriteSinkKind::File;
+#if defined(_WIN32)
+    sink->win_handle = ::CreateFileW(
+        filepath.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr);
+    if (sink->win_handle == INVALID_HANDLE_VALUE) {
+        return Error{ std::error_code(static_cast<int>(::GetLastError()), std::system_category()) };
+    }
+#else
+    sink->fd = ::open(filepath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (sink->fd < 0) {
+        return Error{ std::error_code(errno, std::generic_category()) };
+    }
+#endif
+    return Error{};
+}
+
+inline void CloseWriteSinkFile(WriteSink* sink) noexcept
+{
+#if defined(_WIN32)
+    if (sink->win_handle != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(sink->win_handle);
+        sink->win_handle = INVALID_HANDLE_VALUE;
+    }
+#else
+    if (sink->fd >= 0) {
+        ::close(sink->fd);
+        sink->fd = -1;
+    }
+#endif
+}
+
+inline Error WriteMtlFile(const std::filesystem::path& mtl_filepath, const Materials& materials, bool use_crlf)
+{
+    WriteSink sink{};
+    Error     open_err = OpenWriteSinkFile(&sink, mtl_filepath);
+    if (open_err) {
+        return open_err;
+    }
+    Error err = WriteMtlToSink(&sink, materials, use_crlf);
+    CloseWriteSinkFile(&sink);
+    return err;
+}
+
+inline Error WriteMtlStream(std::ostream& mtl_stream, const Materials& materials, bool use_crlf)
+{
+    WriteSink sink{};
+    sink.kind       = WriteSinkKind::Ostream;
+    sink.out_stream = &mtl_stream;
+    return WriteMtlToSink(&sink, materials, use_crlf);
+}
+
+inline Error WriteMtlBuffer(std::string& out_mtl, const Materials& materials, bool use_crlf)
+{
+    out_mtl.clear();
+    WriteSink sink{};
+    sink.kind    = WriteSinkKind::String;
+    sink.out_str = &out_mtl;
+    return WriteMtlToSink(&sink, materials, use_crlf);
+}
+
+inline Error WriteFile(const std::filesystem::path& obj_filepath, const Result& result, const WriteOptions& options)
+{
+    if (result.error) {
+        return result.error;
+    }
+    if (obj_filepath.empty()) {
+        return Error{ std::make_error_code(std::errc::invalid_argument) };
+    }
+
+    std::string mtl_name;
+    const bool  emit_mtl = options.write_materials && !result.materials.empty();
+    if (emit_mtl) {
+        mtl_name = options.mtl_filename.empty() ? (obj_filepath.stem().string() + ".mtl") : options.mtl_filename;
+    }
+
+    WriteSink sink{};
+    Error     open_err = OpenWriteSinkFile(&sink, obj_filepath);
+    if (open_err) {
+        return open_err;
+    }
+    Error err = WriteObjToSink(&sink, result, options, mtl_name);
+    CloseWriteSinkFile(&sink);
+    if (err) {
+        return err;
+    }
+
+    if (emit_mtl) {
+        const std::filesystem::path mtl_path = obj_filepath.parent_path() / std::filesystem::path(mtl_name);
+        return detail::WriteMtlFile(mtl_path, result.materials, options.use_crlf);
+    }
+    return Error{};
+}
+
+inline Error WriteStream(std::ostream& obj_stream, const Result& result, const WriteOptions& options)
+{
+    WriteSink sink{};
+    sink.kind       = WriteSinkKind::Ostream;
+    sink.out_stream = &obj_stream;
+    const std::string_view mtl_name =
+        (options.write_materials && !result.materials.empty()) ? std::string_view(options.mtl_filename) : std::string_view{};
+    return WriteObjToSink(&sink, result, options, mtl_name);
+}
+
+inline Error WriteBuffer(std::string& out_obj, const Result& result, const WriteOptions& options)
+{
+    out_obj.clear();
+    WriteSink sink{};
+    sink.kind    = WriteSinkKind::String;
+    sink.out_str = &out_obj;
+    const std::string_view mtl_name =
+        (options.write_materials && !result.materials.empty()) ? std::string_view(options.mtl_filename) : std::string_view{};
+    return WriteObjToSink(&sink, result, options, mtl_name);
+}
+
 } // namespace detail
 
 /// <summary>
@@ -14710,42 +15799,39 @@ inline bool Triangulate(Result& result)
     return detail::Triangulate(result);
 }
 
-inline GpuMesh MakeGpuOomResult() noexcept
-{
-    GpuMesh err_mesh{};
-    err_mesh.error = Error{ std::make_error_code(std::errc::not_enough_memory) };
-    return err_mesh;
-}
-
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((optimize("fp-contract=off")))
-#endif
-inline float ComputePositionsSphereRadius(
-    const float* positions,
-    uint32_t     vertex_count,
-    uint32_t     stride,
-    const float  center[3]) noexcept
-{
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-    float r2 = 0.0f;
-    for (uint32_t v = 0; v < vertex_count; ++v) {
-        const float* p  = positions + static_cast<size_t>(v) * stride;
-        const float  dx = p[0] - center[0];
-        const float  dy = p[1] - center[1];
-        const float  dz = p[2] - center[2];
-        const float  d2 = dx * dx + dy * dy + dz * dz;
-        if (d2 > r2) {
-            r2 = d2;
-        }
-    }
-    return std::sqrt(r2);
-}
-
 inline GpuMesh BuildGpuMesh(const Result& result, const GpuMeshOptions& options)
 {
     return detail::BuildGpuMesh(result, options);
+}
+
+inline Error WriteFile(const std::filesystem::path& obj_filepath, const Result& result, const WriteOptions& options)
+{
+    return detail::WriteFile(obj_filepath, result, options);
+}
+
+inline Error WriteStream(std::ostream& obj_stream, const Result& result, const WriteOptions& options)
+{
+    return detail::WriteStream(obj_stream, result, options);
+}
+
+inline Error WriteBuffer(std::string& out_obj, const Result& result, const WriteOptions& options)
+{
+    return detail::WriteBuffer(out_obj, result, options);
+}
+
+inline Error WriteMtlFile(const std::filesystem::path& mtl_filepath, const Materials& materials, bool use_crlf)
+{
+    return detail::WriteMtlFile(mtl_filepath, materials, use_crlf);
+}
+
+inline Error WriteMtlStream(std::ostream& mtl_stream, const Materials& materials, bool use_crlf)
+{
+    return detail::WriteMtlStream(mtl_stream, materials, use_crlf);
+}
+
+inline Error WriteMtlBuffer(std::string& out_mtl, const Materials& materials, bool use_crlf)
+{
+    return detail::WriteMtlBuffer(out_mtl, materials, use_crlf);
 }
 
 } // namespace rapidobj
