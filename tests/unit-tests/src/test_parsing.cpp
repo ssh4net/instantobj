@@ -2042,4 +2042,99 @@ TEST_CASE("rapidobj::WriteObjAndMtl")
         CHECK(re.shapes[0].mesh.material_ids == synth.shapes[0].mesh.material_ids);
         CHECK(re.shapes[0].mesh.smoothing_group_ids == synth.shapes[0].mesh.smoothing_group_ids);
     }
+
+    SUBCASE("explicit FloatFormat modes: Scientific, Fixed, FixedPadded, Shortest")
+    {
+        const std::string mtl = "newmtl m\nKd 0.5 0.0 1.0\nNs 32.0\n";
+        const std::string obj =
+            "mtllib f.mtl\n"
+            "v 0.0 0.5 -1.0\n"
+            "v 0.12345679 1.0e-5 1099511627776.0\n"
+            "v 2.25 -0.75 0.0\n"
+            "vt 0.0 0.5\n"
+            "vn 0.0 0.0 1.0\n"
+            "usemtl m\n"
+            "f 1/1/1 2/1/1 3/1/1\n";
+
+        auto orig = rapidobj::ParseBuffer(obj, MaterialLibrary::String(mtl));
+        REQUIRE(!orig.error);
+
+        // 1. Explicit Scientific (shortest exact round-trip, precision = 0)
+        {
+            WriteOptions opts{};
+            opts.float_format    = FloatFormat::Scientific;
+            opts.float_precision = 0;
+            opts.mtl_filename    = "f.mtl";
+            std::string out_obj;
+            std::string out_mtl;
+            REQUIRE(!rapidobj::WriteBuffer(out_obj, orig, opts));
+            REQUIRE(!rapidobj::WriteMtlBuffer(out_mtl, orig.materials, false, opts.float_format, opts.float_precision));
+
+            CHECK(out_obj.find("v 0e+00 5e-01 -1e+00\n") != std::string::npos);
+            CHECK(out_obj.find("vt 0e+00 5e-01\n") != std::string::npos);
+            CHECK(out_obj.find("vn 0e+00 0e+00 1e+00\n") != std::string::npos);
+            CHECK(out_mtl.find("Kd 5e-01 0e+00 1e+00\n") != std::string::npos);
+
+            // Lossless IEEE-754 float32 round-trip
+            auto re = rapidobj::ParseBuffer(out_obj, MaterialLibrary::String(out_mtl));
+            REQUIRE(!re.error);
+            CHECK(PodArraysEqual(re.attributes.positions, orig.attributes.positions));
+            CHECK(PodArraysEqual(re.attributes.texcoords, orig.attributes.texcoords));
+            CHECK(PodArraysEqual(re.attributes.normals, orig.attributes.normals));
+        }
+
+        // 2. Explicit Scientific with fixed decimal digits (precision = 6)
+        {
+            WriteOptions opts{};
+            opts.float_format    = FloatFormat::Scientific;
+            opts.float_precision = 6;
+            std::string out_obj;
+            REQUIRE(!rapidobj::WriteBuffer(out_obj, orig, opts));
+            CHECK(out_obj.find("v 0.000000e+00 5.000000e-01 -1.000000e+00\n") != std::string::npos);
+            CHECK(out_obj.find("vt 0.000000e+00 5.000000e-01\n") != std::string::npos);
+            CHECK(out_obj.find("vn 0.000000e+00 0.000000e+00 1.000000e+00\n") != std::string::npos);
+        }
+
+        // 3. Explicit Fixed (never emits scientific 'e'/'E', even for 1e-5 and 1e12)
+        {
+            WriteOptions opts{};
+            opts.float_format    = FloatFormat::Fixed;
+            opts.float_precision = 5;
+            opts.write_materials = false;
+            std::string out_obj;
+            REQUIRE(!rapidobj::WriteBuffer(out_obj, orig, opts));
+            CHECK(out_obj.find("v 0 0.5 -1\n") != std::string::npos);
+            CHECK(out_obj.find("0.00001 1099511627776\n") != std::string::npos);
+            CHECK(out_obj.find('e') == std::string::npos);
+            CHECK(out_obj.find('E') == std::string::npos);
+        }
+
+        // 4. Explicit FixedPadded (exact zero-padded decimal places, never scientific)
+        {
+            WriteOptions opts{};
+            opts.float_format    = FloatFormat::FixedPadded;
+            opts.float_precision = 4;
+            opts.write_materials = false;
+            std::string out_obj;
+            REQUIRE(!rapidobj::WriteBuffer(out_obj, orig, opts));
+            CHECK(out_obj.find("v 0.0000 0.5000 -1.0000\n") != std::string::npos);
+            CHECK(out_obj.find("vt 0.0000 0.5000\n") != std::string::npos);
+            CHECK(out_obj.find("vn 0.0000 0.0000 1.0000\n") != std::string::npos);
+            CHECK(out_obj.find('e') == std::string::npos);
+            CHECK(out_obj.find('E') == std::string::npos);
+        }
+
+        // 5. Explicit Shortest ignores float_precision and guarantees exact float32 round-trip
+        {
+            WriteOptions opts{};
+            opts.float_format    = FloatFormat::Shortest;
+            opts.float_precision = 2; // ignored by Shortest
+            opts.mtl_filename    = "f.mtl";
+            std::string out_obj;
+            REQUIRE(!rapidobj::WriteBuffer(out_obj, orig, opts));
+            auto re = rapidobj::ParseBuffer(out_obj, MaterialLibrary::String(mtl));
+            REQUIRE(!re.error);
+            CHECK(PodArraysEqual(re.attributes.positions, orig.attributes.positions));
+        }
+    }
 }

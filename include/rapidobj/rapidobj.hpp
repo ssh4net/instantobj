@@ -564,6 +564,14 @@ struct [[nodiscard]] GpuMesh final {
     Error error{};
 };
 
+enum class FloatFormat : uint8_t {
+    Auto,        // shortest exact IEEE-754 when float_precision == 0; trimmed fixed when 1..9
+    Shortest,    // shortest exact IEEE-754 round-trip (fixed or scientific, whichever is shorter)
+    Fixed,       // non-scientific decimal, trailing fractional zeros stripped (default precision 6 if 0)
+    FixedPadded, // non-scientific decimal, exact decimal places padded with zeros (default precision 6 if 0)
+    Scientific,  // explicit scientific notation (shortest exact if float_precision == 0, else exact decimal digits)
+};
+
 struct WriteOptions final {
     bool        write_texcoords = true;
     bool        write_normals   = true;
@@ -574,7 +582,8 @@ struct WriteOptions final {
     bool        write_points    = true;
     bool        flip_texcoord_v = false;
     bool        use_crlf        = false;
-    uint8_t     float_precision = 0; // 0 = shortest exact IEEE-754 round-trip; 1..9 = fixed decimal digits
+    FloatFormat float_format    = FloatFormat::Auto;
+    uint8_t     float_precision = 0; // 0 = shortest (Auto/Shortest/Scientific) or 6 (Fixed/FixedPadded); 1..9 = digits
     std::string mtl_filename    = {};
     size_t      max_threads     = 0; // 0 = auto (hardware_concurrency)
 };
@@ -622,17 +631,23 @@ inline Error WriteBuffer(
 inline Error WriteMtlFile(
     const std::filesystem::path& mtl_filepath,
     const Materials&             materials,
-    bool                         use_crlf = false);
+    bool                         use_crlf        = false,
+    FloatFormat                  float_format    = FloatFormat::Auto,
+    uint8_t                      float_precision = 0);
 
 inline Error WriteMtlStream(
     std::ostream&    mtl_stream,
     const Materials& materials,
-    bool             use_crlf = false);
+    bool             use_crlf        = false,
+    FloatFormat      float_format    = FloatFormat::Auto,
+    uint8_t          float_precision = 0);
 
 inline Error WriteMtlBuffer(
     std::string&     out_mtl,
     const Materials& materials,
-    bool             use_crlf = false);
+    bool             use_crlf        = false,
+    FloatFormat      float_format    = FloatFormat::Auto,
+    uint8_t          float_precision = 0);
 
 } // namespace rapidobj
 
@@ -14867,50 +14882,143 @@ inline char* WriteInt32Fast(char* p, int32_t v) noexcept
     return WriteUInt32Fast(p, static_cast<uint32_t>(v));
 }
 
-inline char* WriteFloatFast(char* p, float val, uint8_t precision) noexcept
+#if (defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L) || (defined(_MSC_VER) && _MSC_VER >= 1924) || \
+    (defined(_LIBCPP_VERSION) && _LIBCPP_VERSION >= 14000) || (defined(__APPLE__) && defined(__clang__) && __clang_major__ >= 15)
+#define RAPIDOBJ_HAS_FLOAT_TO_CHARS 1
+#endif
+
+inline char* WriteFloatFixedFast(char* p, float val, uint8_t precision, bool strip_trailing) noexcept
 {
+    const uint8_t prec = (precision == 0u) ? uint8_t(6u) : ((precision > 9u) ? uint8_t(9u) : precision);
     if (!std::isfinite(val) || val == 0.0f) {
         *p++ = '0';
+        if (!strip_trailing) {
+            *p++ = '.';
+            std::memset(p, '0', prec);
+            p += prec;
+        }
         return p;
     }
 
-    if (precision > 0u) {
-        const uint8_t prec = (precision > 9u) ? uint8_t(9u) : precision;
-        const bool    neg  = val < 0.0f;
-        const float   aval = neg ? -val : val;
-        if (aval < 1e9f) {
-            static constexpr double   kPow10D[10] = { 1.0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9 };
-            static constexpr uint64_t kPow10U[10] = { 1ULL,       10ULL,       100ULL,      1000ULL,     10000ULL,
-                                                      100000ULL,  1000000ULL,  10000000ULL, 100000000ULL, 1000000000ULL };
-            const uint64_t scale  = kPow10U[prec];
-            const uint64_t scaled = static_cast<uint64_t>(static_cast<double>(aval) * kPow10D[prec] + 0.5);
-            if (scaled == 0ULL) {
-                *p++ = '0';
-                return p;
-            }
-            if (neg) {
-                *p++ = '-';
-            }
-            const uint64_t ipart = scaled / scale;
-            uint64_t       fpart = scaled - ipart * scale;
-            p                    = WriteUInt64Fast(p, ipart);
-            if (fpart != 0ULL) {
+    const bool  neg  = val < 0.0f;
+    const float aval = neg ? -val : val;
+    if (aval < 1e9f) {
+        static constexpr double   kPow10D[10] = { 1.0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9 };
+        static constexpr uint64_t kPow10U[10] = { 1ULL,       10ULL,       100ULL,      1000ULL,     10000ULL,
+                                                  100000ULL,  1000000ULL,  10000000ULL, 100000000ULL, 1000000000ULL };
+        const uint64_t scale  = kPow10U[prec];
+        const uint64_t scaled = static_cast<uint64_t>(static_cast<double>(aval) * kPow10D[prec] + 0.5);
+        if (scaled == 0ULL) {
+            *p++ = '0';
+            if (!strip_trailing) {
                 *p++ = '.';
-                char fbuf[10];
-                for (int i = static_cast<int>(prec) - 1; i >= 0; --i) {
-                    const uint64_t q = fpart / 10ULL;
-                    fbuf[i]          = static_cast<char>('0' + (fpart - q * 10ULL));
-                    fpart            = q;
-                }
-                int flen = static_cast<int>(prec);
-                while (flen > 0 && fbuf[flen - 1] == '0') {
-                    --flen;
-                }
-                std::memcpy(p, fbuf, static_cast<size_t>(flen));
-                p += flen;
+                std::memset(p, '0', prec);
+                p += prec;
             }
             return p;
         }
+        if (neg) {
+            *p++ = '-';
+        }
+        const uint64_t ipart = scaled / scale;
+        uint64_t       fpart = scaled - ipart * scale;
+        p                    = WriteUInt64Fast(p, ipart);
+        if (!strip_trailing || fpart != 0ULL) {
+            *p++ = '.';
+            char fbuf[10];
+            for (int i = static_cast<int>(prec) - 1; i >= 0; --i) {
+                const uint64_t q = fpart / 10ULL;
+                fbuf[i]          = static_cast<char>('0' + (fpart - q * 10ULL));
+                fpart            = q;
+            }
+            int flen = static_cast<int>(prec);
+            if (strip_trailing) {
+                while (flen > 0 && fbuf[flen - 1] == '0') {
+                    --flen;
+                }
+            }
+            std::memcpy(p, fbuf, static_cast<size_t>(flen));
+            p += flen;
+        }
+        return p;
+    }
+
+#if defined(RAPIDOBJ_HAS_FLOAT_TO_CHARS)
+    auto [end_ptr, ec] = std::to_chars(p, p + 64, val, std::chars_format::fixed, static_cast<int>(prec));
+    if (ec == std::errc()) {
+        if (strip_trailing) {
+            while (end_ptr > p && end_ptr[-1] == '0') {
+                --end_ptr;
+            }
+            if (end_ptr > p && end_ptr[-1] == '.') {
+                --end_ptr;
+            }
+        }
+        return end_ptr;
+    }
+#endif
+    const int n = std::snprintf(p, 64, "%.*f", static_cast<int>(prec), static_cast<double>(val));
+    char* end_p = p + (n > 0 ? n : 0);
+    if (strip_trailing) {
+        while (end_p > p && end_p[-1] == '0') {
+            --end_p;
+        }
+        if (end_p > p && end_p[-1] == '.') {
+            --end_p;
+        }
+    }
+    return end_p;
+}
+
+inline char* WriteFloatScientificFast(char* p, float val, uint8_t precision) noexcept
+{
+    const float safe_val = (!std::isfinite(val) || val == 0.0f) ? 0.0f : val;
+    const uint8_t prec   = (precision > 9u) ? uint8_t(9u) : precision;
+
+#if defined(RAPIDOBJ_HAS_FLOAT_TO_CHARS)
+    if (prec == 0u) {
+        auto [end_ptr, ec] = std::to_chars(p, p + 32, safe_val, std::chars_format::scientific);
+        if (ec == std::errc()) {
+            return end_ptr;
+        }
+    } else {
+        auto [end_ptr, ec] =
+            std::to_chars(p, p + 32, safe_val, std::chars_format::scientific, static_cast<int>(prec));
+        if (ec == std::errc()) {
+            return end_ptr;
+        }
+    }
+#endif
+    const int n = std::snprintf(
+        p, 32, "%.*e", static_cast<int>(prec == 0u ? uint8_t(8u) : prec), static_cast<double>(safe_val));
+    return p + (n > 0 ? n : 0);
+}
+
+inline char* WriteFloatFast(
+    char*       p,
+    float       val,
+    uint8_t     precision,
+    FloatFormat format = FloatFormat::Auto) noexcept
+{
+    if (format == FloatFormat::Scientific) {
+        return WriteFloatScientificFast(p, val, precision);
+    }
+    if (format == FloatFormat::Fixed) {
+        return WriteFloatFixedFast(p, val, precision, true);
+    }
+    if (format == FloatFormat::FixedPadded) {
+        return WriteFloatFixedFast(p, val, precision, false);
+    }
+    if (format == FloatFormat::Auto && precision > 0u) {
+        const float aval = val < 0.0f ? -val : val;
+        if (std::isfinite(val) && aval < 1e9f) {
+            return WriteFloatFixedFast(p, val, precision, true);
+        }
+    }
+
+    if (!std::isfinite(val) || val == 0.0f) {
+        *p++ = '0';
+        return p;
     }
 
     // Fast exact small-integer check (covers 0, +/-1, integer coordinates/normals/UVs)
@@ -14921,8 +15029,7 @@ inline char* WriteFloatFast(char* p, float val, uint8_t precision) noexcept
         }
     }
 
-#if (defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L) || (defined(_MSC_VER) && _MSC_VER >= 1924) || \
-    (defined(__APPLE__) && defined(__clang__) && __clang_major__ >= 15)
+#if defined(RAPIDOBJ_HAS_FLOAT_TO_CHARS)
     auto [end_ptr, ec] = std::to_chars(p, p + 32, val);
     if (ec == std::errc()) {
         return end_ptr;
@@ -14996,6 +15103,7 @@ struct WriteBatchCtx final {
     bool                       write_sm{};
     bool                       flip_v{};
     bool                       use_crlf{};
+    FloatFormat                float_fmt{ FloatFormat::Auto };
     uint8_t                    precision{};
     std::vector<char>*         worker_bufs{};
     size_t*                    worker_lens{};
@@ -15013,6 +15121,7 @@ inline void WriteBatchWorker(void* raw_ctx, size_t worker_id)
     const size_t       end  = std::min<size_t>(begin + kWriteChunkItems, ctx->total_items);
     std::vector<char>& buf  = ctx->worker_bufs[worker_id];
     const bool         crlf = ctx->use_crlf;
+    const FloatFormat  ffmt = ctx->float_fmt;
     const uint8_t      prec = ctx->precision;
     char*              p    = buf.data();
 
@@ -15022,34 +15131,34 @@ inline void WriteBatchWorker(void* raw_ctx, size_t worker_id)
         const float* col = (ctx->color_data != nullptr) ? (ctx->color_data + begin * 3u) : nullptr;
         if (col != nullptr) {
             for (size_t i = begin; i < end; ++i) {
-                p    = EnsureWriteCap(buf, p, 240u);
+                p    = EnsureWriteCap(buf, p, 448u);
                 p[0] = 'v';
                 p[1] = ' ';
-                p    = WriteFloatFast(p + 2, pos[0], prec);
+                p    = WriteFloatFast(p + 2, pos[0], prec, ffmt);
                 *p++ = ' ';
-                p    = WriteFloatFast(p, pos[1], prec);
+                p    = WriteFloatFast(p, pos[1], prec, ffmt);
                 *p++ = ' ';
-                p    = WriteFloatFast(p, pos[2], prec);
+                p    = WriteFloatFast(p, pos[2], prec, ffmt);
                 *p++ = ' ';
-                p    = WriteFloatFast(p, col[0], prec);
+                p    = WriteFloatFast(p, col[0], prec, ffmt);
                 *p++ = ' ';
-                p    = WriteFloatFast(p, col[1], prec);
+                p    = WriteFloatFast(p, col[1], prec, ffmt);
                 *p++ = ' ';
-                p    = WriteFloatFast(p, col[2], prec);
+                p    = WriteFloatFast(p, col[2], prec, ffmt);
                 p    = WriteEolFast(p, crlf);
                 pos += 3;
                 col += 3;
             }
         } else {
             for (size_t i = begin; i < end; ++i) {
-                p    = EnsureWriteCap(buf, p, 128u);
+                p    = EnsureWriteCap(buf, p, 256u);
                 p[0] = 'v';
                 p[1] = ' ';
-                p    = WriteFloatFast(p + 2, pos[0], prec);
+                p    = WriteFloatFast(p + 2, pos[0], prec, ffmt);
                 *p++ = ' ';
-                p    = WriteFloatFast(p, pos[1], prec);
+                p    = WriteFloatFast(p, pos[1], prec, ffmt);
                 *p++ = ' ';
-                p    = WriteFloatFast(p, pos[2], prec);
+                p    = WriteFloatFast(p, pos[2], prec, ffmt);
                 p    = WriteEolFast(p, crlf);
                 pos += 3;
             }
@@ -15060,14 +15169,14 @@ inline void WriteBatchWorker(void* raw_ctx, size_t worker_id)
         const float* tc     = ctx->attr_data + begin * 2u;
         const bool   flip_v = ctx->flip_v;
         for (size_t i = begin; i < end; ++i) {
-            p         = EnsureWriteCap(buf, p, 96u);
+            p         = EnsureWriteCap(buf, p, 160u);
             p[0]      = 'v';
             p[1]      = 't';
             p[2]      = ' ';
-            p         = WriteFloatFast(p + 3, tc[0], prec);
+            p         = WriteFloatFast(p + 3, tc[0], prec, ffmt);
             *p++      = ' ';
             const float tv = flip_v ? (1.0f - tc[1]) : tc[1];
-            p         = WriteFloatFast(p, tv, prec);
+            p         = WriteFloatFast(p, tv, prec, ffmt);
             p         = WriteEolFast(p, crlf);
             tc += 2;
         }
@@ -15076,15 +15185,15 @@ inline void WriteBatchWorker(void* raw_ctx, size_t worker_id)
     case WriteBatchKind::Normals: {
         const float* vn = ctx->attr_data + begin * 3u;
         for (size_t i = begin; i < end; ++i) {
-            p    = EnsureWriteCap(buf, p, 128u);
+            p    = EnsureWriteCap(buf, p, 256u);
             p[0] = 'v';
             p[1] = 'n';
             p[2] = ' ';
-            p    = WriteFloatFast(p + 3, vn[0], prec);
+            p    = WriteFloatFast(p + 3, vn[0], prec, ffmt);
             *p++ = ' ';
-            p    = WriteFloatFast(p, vn[1], prec);
+            p    = WriteFloatFast(p, vn[1], prec, ffmt);
             *p++ = ' ';
-            p    = WriteFloatFast(p, vn[2], prec);
+            p    = WriteFloatFast(p, vn[2], prec, ffmt);
             p    = WriteEolFast(p, crlf);
             vn += 3;
         }
@@ -15192,31 +15301,37 @@ inline bool FlushParallelBatchSection(
     return true;
 }
 
-inline void AppendMtlFloat3(std::string& out, const char* tag, const Float3& v, bool crlf)
+inline void AppendMtlFloat3(
+    std::string&  out,
+    const char*   tag,
+    const Float3& v,
+    bool          crlf,
+    FloatFormat   ffmt,
+    uint8_t       prec)
 {
-    char  buf[128];
-    char* p = buf;
+    char         buf[256];
+    char*        p    = buf;
     const size_t tlen = std::strlen(tag);
-    p       = WriteStrFast(p, tag, tlen);
-    *p++    = ' ';
-    p       = WriteFloatFast(p, v[0], 0);
-    *p++    = ' ';
-    p       = WriteFloatFast(p, v[1], 0);
-    *p++    = ' ';
-    p       = WriteFloatFast(p, v[2], 0);
-    p       = WriteEolFast(p, crlf);
+    p                 = WriteStrFast(p, tag, tlen);
+    *p++              = ' ';
+    p                 = WriteFloatFast(p, v[0], prec, ffmt);
+    *p++              = ' ';
+    p                 = WriteFloatFast(p, v[1], prec, ffmt);
+    *p++              = ' ';
+    p                 = WriteFloatFast(p, v[2], prec, ffmt);
+    p                 = WriteEolFast(p, crlf);
     out.append(buf, static_cast<size_t>(p - buf));
 }
 
-inline void AppendMtlFloat(std::string& out, const char* tag, float v, bool crlf)
+inline void AppendMtlFloat(std::string& out, const char* tag, float v, bool crlf, FloatFormat ffmt, uint8_t prec)
 {
-    char  buf[64];
-    char* p = buf;
+    char         buf[96];
+    char*        p    = buf;
     const size_t tlen = std::strlen(tag);
-    p       = WriteStrFast(p, tag, tlen);
-    *p++    = ' ';
-    p       = WriteFloatFast(p, v, 0);
-    p       = WriteEolFast(p, crlf);
+    p                 = WriteStrFast(p, tag, tlen);
+    *p++              = ' ';
+    p                 = WriteFloatFast(p, v, prec, ffmt);
+    p                 = WriteEolFast(p, crlf);
     out.append(buf, static_cast<size_t>(p - buf));
 }
 
@@ -15225,7 +15340,9 @@ inline void AppendMtlTextureLine(
     const char*          tag,
     const std::string&   texname,
     const TextureOption& opt,
-    bool                 crlf)
+    bool                 crlf,
+    FloatFormat          ffmt,
+    uint8_t              prec)
 {
     if (texname.empty()) {
         return;
@@ -15243,42 +15360,42 @@ inline void AppendMtlTextureLine(
         out.append(" -clamp on");
     }
     if (opt.sharpness != 1.0f) {
-        p    = WriteStrFast(buf, " -boost ", 8u);
-        p    = WriteFloatFast(p, opt.sharpness, 0);
+        p = WriteStrFast(buf, " -boost ", 8u);
+        p = WriteFloatFast(p, opt.sharpness, prec, ffmt);
         out.append(buf, static_cast<size_t>(p - buf));
     }
     if (opt.brightness != 0.0f || opt.contrast != 1.0f) {
         p    = WriteStrFast(buf, " -mm ", 5u);
-        p    = WriteFloatFast(p, opt.brightness, 0);
+        p    = WriteFloatFast(p, opt.brightness, prec, ffmt);
         *p++ = ' ';
-        p    = WriteFloatFast(p, opt.contrast, 0);
+        p    = WriteFloatFast(p, opt.contrast, prec, ffmt);
         out.append(buf, static_cast<size_t>(p - buf));
     }
     if (opt.origin_offset[0] != 0.0f || opt.origin_offset[1] != 0.0f || opt.origin_offset[2] != 0.0f) {
         p    = WriteStrFast(buf, " -o ", 4u);
-        p    = WriteFloatFast(p, opt.origin_offset[0], 0);
+        p    = WriteFloatFast(p, opt.origin_offset[0], prec, ffmt);
         *p++ = ' ';
-        p    = WriteFloatFast(p, opt.origin_offset[1], 0);
+        p    = WriteFloatFast(p, opt.origin_offset[1], prec, ffmt);
         *p++ = ' ';
-        p    = WriteFloatFast(p, opt.origin_offset[2], 0);
+        p    = WriteFloatFast(p, opt.origin_offset[2], prec, ffmt);
         out.append(buf, static_cast<size_t>(p - buf));
     }
     if (opt.scale[0] != 1.0f || opt.scale[1] != 1.0f || opt.scale[2] != 1.0f) {
         p    = WriteStrFast(buf, " -s ", 4u);
-        p    = WriteFloatFast(p, opt.scale[0], 0);
+        p    = WriteFloatFast(p, opt.scale[0], prec, ffmt);
         *p++ = ' ';
-        p    = WriteFloatFast(p, opt.scale[1], 0);
+        p    = WriteFloatFast(p, opt.scale[1], prec, ffmt);
         *p++ = ' ';
-        p    = WriteFloatFast(p, opt.scale[2], 0);
+        p    = WriteFloatFast(p, opt.scale[2], prec, ffmt);
         out.append(buf, static_cast<size_t>(p - buf));
     }
     if (opt.turbulence[0] != 0.0f || opt.turbulence[1] != 0.0f || opt.turbulence[2] != 0.0f) {
         p    = WriteStrFast(buf, " -t ", 4u);
-        p    = WriteFloatFast(p, opt.turbulence[0], 0);
+        p    = WriteFloatFast(p, opt.turbulence[0], prec, ffmt);
         *p++ = ' ';
-        p    = WriteFloatFast(p, opt.turbulence[1], 0);
+        p    = WriteFloatFast(p, opt.turbulence[1], prec, ffmt);
         *p++ = ' ';
-        p    = WriteFloatFast(p, opt.turbulence[2], 0);
+        p    = WriteFloatFast(p, opt.turbulence[2], prec, ffmt);
         out.append(buf, static_cast<size_t>(p - buf));
     }
     if (opt.texture_resolution >= 0) {
@@ -15288,7 +15405,7 @@ inline void AppendMtlTextureLine(
     }
     if (opt.bump_multiplier != 1.0f) {
         p = WriteStrFast(buf, " -bm ", 5u);
-        p = WriteFloatFast(p, opt.bump_multiplier, 0);
+        p = WriteFloatFast(p, opt.bump_multiplier, prec, ffmt);
         out.append(buf, static_cast<size_t>(p - buf));
     }
     if (opt.imfchan != 'm') {
@@ -15316,7 +15433,12 @@ inline void AppendMtlTextureLine(
     out.push_back('\n');
 }
 
-inline void FormatMaterialsToString(std::string& out, const Materials& materials, bool use_crlf)
+inline void FormatMaterialsToString(
+    std::string&     out,
+    const Materials& materials,
+    bool             use_crlf,
+    FloatFormat      ffmt = FloatFormat::Auto,
+    uint8_t          prec = 0)
 {
     out.reserve(out.size() + materials.size() * 256u);
     const char* const eol     = use_crlf ? "\r\n" : "\n";
@@ -15331,18 +15453,18 @@ inline void FormatMaterialsToString(std::string& out, const Materials& materials
         out.append(m.name);
         out.append(eol, eol_len);
 
-        AppendMtlFloat3(out, "Ka", m.ambient, use_crlf);
-        AppendMtlFloat3(out, "Kd", m.diffuse, use_crlf);
-        AppendMtlFloat3(out, "Ks", m.specular, use_crlf);
+        AppendMtlFloat3(out, "Ka", m.ambient, use_crlf, ffmt, prec);
+        AppendMtlFloat3(out, "Kd", m.diffuse, use_crlf, ffmt, prec);
+        AppendMtlFloat3(out, "Ks", m.specular, use_crlf, ffmt, prec);
         if (m.transmittance[0] != 0.0f || m.transmittance[1] != 0.0f || m.transmittance[2] != 0.0f) {
-            AppendMtlFloat3(out, "Kt", m.transmittance, use_crlf);
+            AppendMtlFloat3(out, "Kt", m.transmittance, use_crlf, ffmt, prec);
         }
         if (m.emission[0] != 0.0f || m.emission[1] != 0.0f || m.emission[2] != 0.0f) {
-            AppendMtlFloat3(out, "Ke", m.emission, use_crlf);
+            AppendMtlFloat3(out, "Ke", m.emission, use_crlf, ffmt, prec);
         }
-        AppendMtlFloat(out, "Ns", m.shininess, use_crlf);
-        AppendMtlFloat(out, "Ni", m.ior, use_crlf);
-        AppendMtlFloat(out, "d", m.dissolve, use_crlf);
+        AppendMtlFloat(out, "Ns", m.shininess, use_crlf, ffmt, prec);
+        AppendMtlFloat(out, "Ni", m.ior, use_crlf, ffmt, prec);
+        AppendMtlFloat(out, "d", m.dissolve, use_crlf, ffmt, prec);
         {
             char  ibuf[32];
             char* ip = WriteStrFast(ibuf, "illum ", 6u);
@@ -15351,34 +15473,40 @@ inline void FormatMaterialsToString(std::string& out, const Materials& materials
             out.append(ibuf, static_cast<size_t>(ip - ibuf));
         }
 
-        if (m.roughness != 0.0f) AppendMtlFloat(out, "Pr", m.roughness, use_crlf);
-        if (m.metallic != 0.0f) AppendMtlFloat(out, "Pm", m.metallic, use_crlf);
-        if (m.sheen != 0.0f) AppendMtlFloat(out, "Ps", m.sheen, use_crlf);
-        if (m.clearcoat_thickness != 0.0f) AppendMtlFloat(out, "Pc", m.clearcoat_thickness, use_crlf);
-        if (m.clearcoat_roughness != 0.0f) AppendMtlFloat(out, "Pcr", m.clearcoat_roughness, use_crlf);
-        if (m.anisotropy != 0.0f) AppendMtlFloat(out, "aniso", m.anisotropy, use_crlf);
-        if (m.anisotropy_rotation != 0.0f) AppendMtlFloat(out, "anisor", m.anisotropy_rotation, use_crlf);
+        if (m.roughness != 0.0f) AppendMtlFloat(out, "Pr", m.roughness, use_crlf, ffmt, prec);
+        if (m.metallic != 0.0f) AppendMtlFloat(out, "Pm", m.metallic, use_crlf, ffmt, prec);
+        if (m.sheen != 0.0f) AppendMtlFloat(out, "Ps", m.sheen, use_crlf, ffmt, prec);
+        if (m.clearcoat_thickness != 0.0f) AppendMtlFloat(out, "Pc", m.clearcoat_thickness, use_crlf, ffmt, prec);
+        if (m.clearcoat_roughness != 0.0f) AppendMtlFloat(out, "Pcr", m.clearcoat_roughness, use_crlf, ffmt, prec);
+        if (m.anisotropy != 0.0f) AppendMtlFloat(out, "aniso", m.anisotropy, use_crlf, ffmt, prec);
+        if (m.anisotropy_rotation != 0.0f) AppendMtlFloat(out, "anisor", m.anisotropy_rotation, use_crlf, ffmt, prec);
 
-        AppendMtlTextureLine(out, "map_Ka", m.ambient_texname, m.ambient_texopt, use_crlf);
-        AppendMtlTextureLine(out, "map_Kd", m.diffuse_texname, m.diffuse_texopt, use_crlf);
-        AppendMtlTextureLine(out, "map_Ks", m.specular_texname, m.specular_texopt, use_crlf);
-        AppendMtlTextureLine(out, "map_Ns", m.specular_highlight_texname, m.specular_highlight_texopt, use_crlf);
-        AppendMtlTextureLine(out, "map_bump", m.bump_texname, m.bump_texopt, use_crlf);
-        AppendMtlTextureLine(out, "disp", m.displacement_texname, m.displacement_texopt, use_crlf);
-        AppendMtlTextureLine(out, "map_d", m.alpha_texname, m.alpha_texopt, use_crlf);
-        AppendMtlTextureLine(out, "refl", m.reflection_texname, m.reflection_texopt, use_crlf);
-        AppendMtlTextureLine(out, "map_Pr", m.roughness_texname, m.roughness_texopt, use_crlf);
-        AppendMtlTextureLine(out, "map_Pm", m.metallic_texname, m.metallic_texopt, use_crlf);
-        AppendMtlTextureLine(out, "map_Ps", m.sheen_texname, m.sheen_texopt, use_crlf);
-        AppendMtlTextureLine(out, "map_Ke", m.emissive_texname, m.emissive_texopt, use_crlf);
-        AppendMtlTextureLine(out, "norm", m.normal_texname, m.normal_texopt, use_crlf);
+        AppendMtlTextureLine(out, "map_Ka", m.ambient_texname, m.ambient_texopt, use_crlf, ffmt, prec);
+        AppendMtlTextureLine(out, "map_Kd", m.diffuse_texname, m.diffuse_texopt, use_crlf, ffmt, prec);
+        AppendMtlTextureLine(out, "map_Ks", m.specular_texname, m.specular_texopt, use_crlf, ffmt, prec);
+        AppendMtlTextureLine(
+            out, "map_Ns", m.specular_highlight_texname, m.specular_highlight_texopt, use_crlf, ffmt, prec);
+        AppendMtlTextureLine(out, "map_bump", m.bump_texname, m.bump_texopt, use_crlf, ffmt, prec);
+        AppendMtlTextureLine(out, "disp", m.displacement_texname, m.displacement_texopt, use_crlf, ffmt, prec);
+        AppendMtlTextureLine(out, "map_d", m.alpha_texname, m.alpha_texopt, use_crlf, ffmt, prec);
+        AppendMtlTextureLine(out, "refl", m.reflection_texname, m.reflection_texopt, use_crlf, ffmt, prec);
+        AppendMtlTextureLine(out, "map_Pr", m.roughness_texname, m.roughness_texopt, use_crlf, ffmt, prec);
+        AppendMtlTextureLine(out, "map_Pm", m.metallic_texname, m.metallic_texopt, use_crlf, ffmt, prec);
+        AppendMtlTextureLine(out, "map_Ps", m.sheen_texname, m.sheen_texopt, use_crlf, ffmt, prec);
+        AppendMtlTextureLine(out, "map_Ke", m.emissive_texname, m.emissive_texopt, use_crlf, ffmt, prec);
+        AppendMtlTextureLine(out, "norm", m.normal_texname, m.normal_texopt, use_crlf, ffmt, prec);
     }
 }
 
-inline Error WriteMtlToSink(WriteSink* sink, const Materials& materials, bool use_crlf)
+inline Error WriteMtlToSink(
+    WriteSink*       sink,
+    const Materials& materials,
+    bool             use_crlf,
+    FloatFormat      ffmt = FloatFormat::Auto,
+    uint8_t          prec = 0)
 {
     std::string mtl_text;
-    FormatMaterialsToString(mtl_text, materials, use_crlf);
+    FormatMaterialsToString(mtl_text, materials, use_crlf, ffmt, prec);
     WriteSinkBytes(sink, mtl_text.data(), mtl_text.size());
     return Error{ sink->error };
 }
@@ -15445,6 +15573,7 @@ inline Error WriteObjToSink(
         ctx.color_data  = has_colors ? result.attributes.colors.data() : nullptr;
         ctx.total_items = pos_count;
         ctx.use_crlf    = use_crlf;
+        ctx.float_fmt   = options.float_format;
         ctx.precision   = options.float_precision;
         if (!FlushParallelBatchSection(sink, ctx, max_workers, worker_bufs, worker_lens)) {
             return Error{ sink->error };
@@ -15459,6 +15588,7 @@ inline Error WriteObjToSink(
         ctx.total_items = vt_count;
         ctx.flip_v      = options.flip_texcoord_v;
         ctx.use_crlf    = use_crlf;
+        ctx.float_fmt   = options.float_format;
         ctx.precision   = options.float_precision;
         if (!FlushParallelBatchSection(sink, ctx, max_workers, worker_bufs, worker_lens)) {
             return Error{ sink->error };
@@ -15472,6 +15602,7 @@ inline Error WriteObjToSink(
         ctx.attr_data   = result.attributes.normals.data();
         ctx.total_items = vn_count;
         ctx.use_crlf    = use_crlf;
+        ctx.float_fmt   = options.float_format;
         ctx.precision   = options.float_precision;
         if (!FlushParallelBatchSection(sink, ctx, max_workers, worker_bufs, worker_lens)) {
             return Error{ sink->error };
@@ -15656,33 +15787,48 @@ inline void CloseWriteSinkFile(WriteSink* sink) noexcept
 #endif
 }
 
-inline Error WriteMtlFile(const std::filesystem::path& mtl_filepath, const Materials& materials, bool use_crlf)
+inline Error WriteMtlFile(
+    const std::filesystem::path& mtl_filepath,
+    const Materials&             materials,
+    bool                         use_crlf,
+    FloatFormat                  float_format    = FloatFormat::Auto,
+    uint8_t                      float_precision = 0)
 {
     WriteSink sink{};
     Error     open_err = OpenWriteSinkFile(&sink, mtl_filepath);
     if (open_err) {
         return open_err;
     }
-    Error err = WriteMtlToSink(&sink, materials, use_crlf);
+    Error err = WriteMtlToSink(&sink, materials, use_crlf, float_format, float_precision);
     CloseWriteSinkFile(&sink);
     return err;
 }
 
-inline Error WriteMtlStream(std::ostream& mtl_stream, const Materials& materials, bool use_crlf)
+inline Error WriteMtlStream(
+    std::ostream&    mtl_stream,
+    const Materials& materials,
+    bool             use_crlf,
+    FloatFormat      float_format    = FloatFormat::Auto,
+    uint8_t          float_precision = 0)
 {
     WriteSink sink{};
     sink.kind       = WriteSinkKind::Ostream;
     sink.out_stream = &mtl_stream;
-    return WriteMtlToSink(&sink, materials, use_crlf);
+    return WriteMtlToSink(&sink, materials, use_crlf, float_format, float_precision);
 }
 
-inline Error WriteMtlBuffer(std::string& out_mtl, const Materials& materials, bool use_crlf)
+inline Error WriteMtlBuffer(
+    std::string&     out_mtl,
+    const Materials& materials,
+    bool             use_crlf,
+    FloatFormat      float_format    = FloatFormat::Auto,
+    uint8_t          float_precision = 0)
 {
     out_mtl.clear();
     WriteSink sink{};
     sink.kind    = WriteSinkKind::String;
     sink.out_str = &out_mtl;
-    return WriteMtlToSink(&sink, materials, use_crlf);
+    return WriteMtlToSink(&sink, materials, use_crlf, float_format, float_precision);
 }
 
 inline Error WriteFile(const std::filesystem::path& obj_filepath, const Result& result, const WriteOptions& options)
@@ -15713,7 +15859,8 @@ inline Error WriteFile(const std::filesystem::path& obj_filepath, const Result& 
 
     if (emit_mtl) {
         const std::filesystem::path mtl_path = obj_filepath.parent_path() / std::filesystem::path(mtl_name);
-        return detail::WriteMtlFile(mtl_path, result.materials, options.use_crlf);
+        return detail::WriteMtlFile(
+            mtl_path, result.materials, options.use_crlf, options.float_format, options.float_precision);
     }
     return Error{};
 }
@@ -15819,19 +15966,34 @@ inline Error WriteBuffer(std::string& out_obj, const Result& result, const Write
     return detail::WriteBuffer(out_obj, result, options);
 }
 
-inline Error WriteMtlFile(const std::filesystem::path& mtl_filepath, const Materials& materials, bool use_crlf)
+inline Error WriteMtlFile(
+    const std::filesystem::path& mtl_filepath,
+    const Materials&             materials,
+    bool                         use_crlf,
+    FloatFormat                  float_format,
+    uint8_t                      float_precision)
 {
-    return detail::WriteMtlFile(mtl_filepath, materials, use_crlf);
+    return detail::WriteMtlFile(mtl_filepath, materials, use_crlf, float_format, float_precision);
 }
 
-inline Error WriteMtlStream(std::ostream& mtl_stream, const Materials& materials, bool use_crlf)
+inline Error WriteMtlStream(
+    std::ostream&    mtl_stream,
+    const Materials& materials,
+    bool             use_crlf,
+    FloatFormat      float_format,
+    uint8_t          float_precision)
 {
-    return detail::WriteMtlStream(mtl_stream, materials, use_crlf);
+    return detail::WriteMtlStream(mtl_stream, materials, use_crlf, float_format, float_precision);
 }
 
-inline Error WriteMtlBuffer(std::string& out_mtl, const Materials& materials, bool use_crlf)
+inline Error WriteMtlBuffer(
+    std::string&     out_mtl,
+    const Materials& materials,
+    bool             use_crlf,
+    FloatFormat      float_format,
+    uint8_t          float_precision)
 {
-    return detail::WriteMtlBuffer(out_mtl, materials, use_crlf);
+    return detail::WriteMtlBuffer(out_mtl, materials, use_crlf, float_format, float_precision);
 }
 
 } // namespace rapidobj
