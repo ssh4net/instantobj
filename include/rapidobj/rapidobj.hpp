@@ -78,14 +78,17 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 #if defined(_MSC_VER) && !defined(__clang__)
 #define RAPIDOBJ_NOINLINE __declspec(noinline)
 #define RAPIDOBJ_TARGET_AVX2 __declspec(noinline)
+#define RAPIDOBJ_TARGET_AVX2_F16C __declspec(noinline)
 #define RAPIDOBJ_TARGET_AVX512BW __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
 #define RAPIDOBJ_NOINLINE __attribute__((noinline))
 #define RAPIDOBJ_TARGET_AVX2 __attribute__((noinline, target("avx2,bmi,popcnt")))
+#define RAPIDOBJ_TARGET_AVX2_F16C __attribute__((noinline, target("avx2,f16c")))
 #define RAPIDOBJ_TARGET_AVX512BW __attribute__((noinline, target("avx512f,avx512bw,avx2,bmi,popcnt")))
 #else
 #define RAPIDOBJ_NOINLINE
 #define RAPIDOBJ_TARGET_AVX2
+#define RAPIDOBJ_TARGET_AVX2_F16C
 #define RAPIDOBJ_TARGET_AVX512BW
 #endif
 
@@ -4766,6 +4769,36 @@ inline int GetCpuSimdLevel() noexcept
 #else
     static const int level = DetectCpuSimdLevel();
     return level;
+#endif
+}
+
+inline bool DetectCpuHasF16C() noexcept
+{
+    if (GetCpuSimdLevel() < 1) {
+        return false;
+    }
+    unsigned int ecx = 0;
+#if defined(_MSC_VER)
+    int regs[4]{};
+    __cpuid(regs, 1);
+    ecx = static_cast<unsigned int>(regs[2]);
+#else
+    unsigned int eax = 0;
+    unsigned int ebx = 0;
+    unsigned int edx = 0;
+    __cpuid(1, eax, ebx, ecx, edx);
+#endif
+    // F16C is ECX bit 29 (OSXSAVE + AVX + XCR0 already verified by GetCpuSimdLevel() >= 1)
+    return (ecx & (1u << 29)) != 0u;
+}
+
+inline bool GetCpuHasF16C() noexcept
+{
+#if defined(__AVX2__) && defined(__F16C__)
+    return true;
+#else
+    static const bool has_f16c = DetectCpuHasF16C();
+    return has_f16c;
 #endif
 }
 #endif
@@ -12884,6 +12917,61 @@ inline uint16_t Float32ToFloat16Bits(float f) noexcept
     return static_cast<uint16_t>(sign | h);
 }
 
+#if defined(RAPIDOBJ_X86_64)
+RAPIDOBJ_TARGET_AVX2_F16C inline void ConvertFloat32ToFloat16ArrayAVX2F16C(
+    const float* src,
+    uint16_t*    dst,
+    size_t       count) noexcept
+{
+    size_t i = 0;
+    for (; i + 16 <= count; i += 16) {
+        const __m256  v0 = _mm256_loadu_ps(src + i);
+        const __m256  v1 = _mm256_loadu_ps(src + i + 8);
+        const __m128i h0 = _mm256_cvtps_ph(v0, _MM_FROUND_TO_NEAREST_INT);
+        const __m128i h1 = _mm256_cvtps_ph(v1, _MM_FROUND_TO_NEAREST_INT);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), h0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 8), h1);
+    }
+    for (; i + 8 <= count; i += 8) {
+        const __m256  v0 = _mm256_loadu_ps(src + i);
+        const __m128i h0 = _mm256_cvtps_ph(v0, _MM_FROUND_TO_NEAREST_INT);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), h0);
+    }
+    for (; i < count; ++i) {
+        dst[i] = Float32ToFloat16Bits(src[i]);
+    }
+}
+#endif
+
+inline void ConvertFloat32ToFloat16Array(const float* src, uint16_t* dst, size_t count) noexcept
+{
+#if defined(RAPIDOBJ_X86_64)
+    if (count >= 8u && GetCpuHasF16C()) {
+        ConvertFloat32ToFloat16ArrayAVX2F16C(src, dst, count);
+        return;
+    }
+#elif defined(RAPIDOBJ_HAS_NEON) && defined(__aarch64__)
+    size_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        const uint16x4_t h0 = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + i)));
+        const uint16x4_t h1 = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + i + 4)));
+        vst1_u16(dst + i, h0);
+        vst1_u16(dst + i + 4, h1);
+    }
+    for (; i + 4 <= count; i += 4) {
+        const uint16x4_t h0 = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + i)));
+        vst1_u16(dst + i, h0);
+    }
+    for (; i < count; ++i) {
+        dst[i] = Float32ToFloat16Bits(src[i]);
+    }
+    return;
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        dst[i] = Float32ToFloat16Bits(src[i]);
+    }
+}
+
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
@@ -12971,10 +13059,10 @@ struct GpuOverflowNode final {
 };
 
 struct GpuCornerEntry final {
-    uint32_t pos_idx{};
-    int32_t  vt_idx{};
-    int32_t  vn_idx{};
-    uint32_t out_idx{};
+    uint32_t pos_idx;
+    int32_t  vt_idx;
+    int32_t  vn_idx;
+    uint32_t out_idx;
 };
 
 struct GpuCornerRange final {
@@ -13125,6 +13213,9 @@ inline void GpuBucketDedupWorker(void* raw_ctx, size_t worker_id)
         uint32_t*             out_vid = ctx->local_vids + off;
 
         for (uint32_t i = 0; i < len; ++i) {
+            if (i + 8u < len) {
+                RAPIDOBJ_PREFETCH(&slot_key[entries[i + 8u].pos_idx & pos_mask]);
+            }
             const GpuCornerEntry& e   = entries[i];
             const uint32_t        lp  = e.pos_idx & pos_mask;
             const uint64_t        key = PackGpuVtxKey(e.vt_idx, e.vn_idx);
@@ -13231,6 +13322,9 @@ inline void EmitGpuVertexSlice(const GpuEmitVertsCtx* ctx, const Index* src, uin
     if (ctx->pos_stride == 4u) {
         float* dp = ctx->dst_pos + static_cast<size_t>(dst_base) * 4;
         for (uint32_t i = 0; i < count; ++i) {
+            if (i + 8u < count) {
+                RAPIDOBJ_PREFETCH(sp + static_cast<size_t>(src[i + 8u].position_index) * 3);
+            }
             const float* p = sp + static_cast<size_t>(src[i].position_index) * 3;
             dp[0]          = p[0];
             dp[1]          = p[1];
@@ -13241,6 +13335,9 @@ inline void EmitGpuVertexSlice(const GpuEmitVertsCtx* ctx, const Index* src, uin
     } else {
         float* dp = ctx->dst_pos + static_cast<size_t>(dst_base) * 3;
         for (uint32_t i = 0; i < count; ++i) {
+            if (i + 8u < count) {
+                RAPIDOBJ_PREFETCH(sp + static_cast<size_t>(src[i + 8u].position_index) * 3);
+            }
             const float* p = sp + static_cast<size_t>(src[i].position_index) * 3;
             dp[0]          = p[0];
             dp[1]          = p[1];
@@ -13287,6 +13384,9 @@ inline void EmitGpuVertexSlice(const GpuEmitVertsCtx* ctx, const Index* src, uin
         if (ctx->tc_fmt == GpuTexcoordFormat::Float2) {
             float* dt = ctx->dst_tc_f32 + static_cast<size_t>(dst_base) * 2;
             for (uint32_t i = 0; i < count; ++i) {
+                if (i + 8u < count && src[i + 8u].texcoord_index >= 0) {
+                    RAPIDOBJ_PREFETCH(st + static_cast<size_t>(src[i + 8u].texcoord_index) * 2);
+                }
                 const int ti = src[i].texcoord_index;
                 if (ti >= 0) {
                     const float* t = st + static_cast<size_t>(ti) * 2;
@@ -13300,7 +13400,27 @@ inline void EmitGpuVertexSlice(const GpuEmitVertsCtx* ctx, const Index* src, uin
             }
         } else {
             uint16_t* dt = ctx->dst_tc_f16 + static_cast<size_t>(dst_base) * 2;
-            for (uint32_t i = 0; i < count; ++i) {
+            uint32_t  i  = 0;
+            alignas(32) float tmp[16];
+            for (; i + 8u <= count; i += 8u) {
+                if (i + 16u < count && src[i + 16u].texcoord_index >= 0) {
+                    RAPIDOBJ_PREFETCH(st + static_cast<size_t>(src[i + 16u].texcoord_index) * 2);
+                }
+                for (uint32_t k = 0; k < 8u; ++k) {
+                    const int ti = src[i + k].texcoord_index;
+                    if (ti >= 0) {
+                        const float* t   = st + static_cast<size_t>(ti) * 2;
+                        tmp[k * 2u + 0u] = t[0];
+                        tmp[k * 2u + 1u] = t[1];
+                    } else {
+                        tmp[k * 2u + 0u] = 0.0f;
+                        tmp[k * 2u + 1u] = 0.0f;
+                    }
+                }
+                ConvertFloat32ToFloat16Array(tmp, dt, 16u);
+                dt += 16;
+            }
+            for (; i < count; ++i) {
                 const int ti = src[i].texcoord_index;
                 if (ti >= 0) {
                     const float* t = st + static_cast<size_t>(ti) * 2;
@@ -13337,6 +13457,363 @@ inline void EmitGpuVertexSlice(const GpuEmitVertsCtx* ctx, const Index* src, uin
     }
 }
 
+struct GpuEmitContiguousCtx final {
+    const float*      src_pos{};
+    const float*      src_norm{};
+    const float*      src_tc{};
+    const float*      src_col{};
+    bool              has_norm{};
+    bool              has_tc{};
+    bool              has_col{};
+    GpuNormalFormat   norm_fmt{ GpuNormalFormat::Float3 };
+    GpuTexcoordFormat tc_fmt{ GpuTexcoordFormat::Float2 };
+    GpuColorFormat    col_fmt{ GpuColorFormat::Float3 };
+    uint32_t          pos_stride{ 3 };
+    float*            dst_pos{};
+    float*            dst_norm_f32{};
+    int16_t*          dst_norm_oct16{};
+    float*            dst_tc_f32{};
+    uint16_t*         dst_tc_f16{};
+    float*            dst_col_f32{};
+    uint8_t*          dst_col_rgba8{};
+    const uint32_t*   vid_to_pos{}; // nullptr => 1:1 identity (vid == pos)
+    uint32_t          vertex_count{};
+    size_t            num_workers{};
+};
+
+inline void GpuEmitContiguousWorker(void* raw_ctx, size_t worker_id) noexcept
+{
+    auto*          ctx   = static_cast<GpuEmitContiguousCtx*>(raw_ctx);
+    const uint32_t total = ctx->vertex_count;
+    const uint32_t chunk = (total + static_cast<uint32_t>(ctx->num_workers) - 1u) /
+                           static_cast<uint32_t>(ctx->num_workers);
+    const uint32_t beg = static_cast<uint32_t>(worker_id) * chunk;
+    if (beg >= total) {
+        return;
+    }
+    const uint32_t end = std::min<uint32_t>(beg + chunk, total);
+    const uint32_t cnt = end - beg;
+
+    if (ctx->vid_to_pos == nullptr) {
+        // Pure contiguous 1:1 identity (zero gather!)
+        if (ctx->pos_stride == 4u) {
+            const float* sp = ctx->src_pos + static_cast<size_t>(beg) * 3;
+            float*       dp = ctx->dst_pos + static_cast<size_t>(beg) * 4;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                dp[0] = sp[0];
+                dp[1] = sp[1];
+                dp[2] = sp[2];
+                dp[3] = 1.0f;
+                sp += 3;
+                dp += 4;
+            }
+        } else {
+            std::memcpy(
+                ctx->dst_pos + static_cast<size_t>(beg) * 3,
+                ctx->src_pos + static_cast<size_t>(beg) * 3,
+                static_cast<size_t>(cnt) * 3 * sizeof(float));
+        }
+
+        if (ctx->has_norm) {
+            const float* sn = ctx->src_norm + static_cast<size_t>(beg) * 3;
+            if (ctx->norm_fmt == GpuNormalFormat::Float3) {
+                std::memcpy(
+                    ctx->dst_norm_f32 + static_cast<size_t>(beg) * 3,
+                    sn,
+                    static_cast<size_t>(cnt) * 3 * sizeof(float));
+            } else {
+                int16_t* dn = ctx->dst_norm_oct16 + static_cast<size_t>(beg) * 2;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    EncodeOctahedralS16(sn[0], sn[1], sn[2], dn);
+                    sn += 3;
+                    dn += 2;
+                }
+            }
+        }
+
+        if (ctx->has_tc) {
+            const float* st = ctx->src_tc + static_cast<size_t>(beg) * 2;
+            if (ctx->tc_fmt == GpuTexcoordFormat::Float2) {
+                std::memcpy(
+                    ctx->dst_tc_f32 + static_cast<size_t>(beg) * 2,
+                    st,
+                    static_cast<size_t>(cnt) * 2 * sizeof(float));
+            } else {
+                ConvertFloat32ToFloat16Array(
+                    st, ctx->dst_tc_f16 + static_cast<size_t>(beg) * 2, static_cast<size_t>(cnt) * 2);
+            }
+        }
+
+        if (ctx->has_col) {
+            const float* sc = ctx->src_col + static_cast<size_t>(beg) * 3;
+            if (ctx->col_fmt == GpuColorFormat::Float3) {
+                std::memcpy(
+                    ctx->dst_col_f32 + static_cast<size_t>(beg) * 3,
+                    sc,
+                    static_cast<size_t>(cnt) * 3 * sizeof(float));
+            } else {
+                uint8_t* dc = ctx->dst_col_rgba8 + static_cast<size_t>(beg) * 4;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    EncodeRgba8Unorm(sc[0], sc[1], sc[2], dc);
+                    sc += 3;
+                    dc += 4;
+                }
+            }
+        }
+        return;
+    }
+
+    // Compacted 1:1 (some unreferenced positions skipped)
+    const uint32_t* const v2p = ctx->vid_to_pos + beg;
+    const float* const    sp  = ctx->src_pos;
+    if (ctx->pos_stride == 4u) {
+        float* dp = ctx->dst_pos + static_cast<size_t>(beg) * 4;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const float* p = sp + static_cast<size_t>(v2p[i]) * 3;
+            dp[0]          = p[0];
+            dp[1]          = p[1];
+            dp[2]          = p[2];
+            dp[3]          = 1.0f;
+            dp += 4;
+        }
+    } else {
+        float* dp = ctx->dst_pos + static_cast<size_t>(beg) * 3;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const float* p = sp + static_cast<size_t>(v2p[i]) * 3;
+            dp[0]          = p[0];
+            dp[1]          = p[1];
+            dp[2]          = p[2];
+            dp += 3;
+        }
+    }
+    if (ctx->has_norm) {
+        const float* const sn = ctx->src_norm;
+        if (ctx->norm_fmt == GpuNormalFormat::Float3) {
+            float* dn = ctx->dst_norm_f32 + static_cast<size_t>(beg) * 3;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                const float* n = sn + static_cast<size_t>(v2p[i]) * 3;
+                dn[0]          = n[0];
+                dn[1]          = n[1];
+                dn[2]          = n[2];
+                dn += 3;
+            }
+        } else {
+            int16_t* dn = ctx->dst_norm_oct16 + static_cast<size_t>(beg) * 2;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                const float* n = sn + static_cast<size_t>(v2p[i]) * 3;
+                EncodeOctahedralS16(n[0], n[1], n[2], dn);
+                dn += 2;
+            }
+        }
+    }
+    if (ctx->has_tc) {
+        const float* const st = ctx->src_tc;
+        if (ctx->tc_fmt == GpuTexcoordFormat::Float2) {
+            float* dt = ctx->dst_tc_f32 + static_cast<size_t>(beg) * 2;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                const float* t = st + static_cast<size_t>(v2p[i]) * 2;
+                dt[0]          = t[0];
+                dt[1]          = t[1];
+                dt += 2;
+            }
+        } else {
+            uint16_t* dt = ctx->dst_tc_f16 + static_cast<size_t>(beg) * 2;
+            uint32_t  i  = 0;
+            alignas(32) float tmp[16];
+            for (; i + 8u <= cnt; i += 8u) {
+                for (uint32_t k = 0; k < 8u; ++k) {
+                    const float* t   = st + static_cast<size_t>(v2p[i + k]) * 2;
+                    tmp[k * 2u + 0u] = t[0];
+                    tmp[k * 2u + 1u] = t[1];
+                }
+                ConvertFloat32ToFloat16Array(tmp, dt, 16u);
+                dt += 16;
+            }
+            for (; i < cnt; ++i) {
+                const float* t = st + static_cast<size_t>(v2p[i]) * 2;
+                dt[0]          = Float32ToFloat16Bits(t[0]);
+                dt[1]          = Float32ToFloat16Bits(t[1]);
+                dt += 2;
+            }
+        }
+    }
+    if (ctx->has_col) {
+        const float* const sc = ctx->src_col;
+        if (ctx->col_fmt == GpuColorFormat::Float3) {
+            float* dc = ctx->dst_col_f32 + static_cast<size_t>(beg) * 3;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                const float* c = sc + static_cast<size_t>(v2p[i]) * 3;
+                dc[0]          = c[0];
+                dc[1]          = c[1];
+                dc[2]          = c[2];
+                dc += 3;
+            }
+        } else {
+            uint8_t* dc = ctx->dst_col_rgba8 + static_cast<size_t>(beg) * 4;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                const float* c = sc + static_cast<size_t>(v2p[i]) * 3;
+                EncodeRgba8Unorm(c[0], c[1], c[2], dc);
+                dc += 4;
+            }
+        }
+    }
+}
+
+struct GpuCheckIdentityCtx final {
+    const std::vector<GpuShapeTriView>* views{};
+    const std::vector<GpuCornerRange>*  worker_ranges{};
+    const std::vector<uint32_t>*        worker_range_off{};
+    bool                                has_tc{};
+    bool                                has_src_norm{};
+    uint8_t*                            worker_ok{};
+};
+
+inline void GpuCheckIdentityWorker(void* raw_ctx, size_t worker_id) noexcept
+{
+    auto*          ctx     = static_cast<GpuCheckIdentityCtx*>(raw_ctx);
+    const bool     has_tc  = ctx->has_tc;
+    const bool     has_vn  = ctx->has_src_norm;
+    const uint32_t r_begin = (*ctx->worker_range_off)[worker_id];
+    const uint32_t r_end   = (*ctx->worker_range_off)[worker_id + 1];
+
+    uint8_t ok = 1u;
+    for (uint32_t r = r_begin; r < r_end && ok; ++r) {
+        const GpuCornerRange&  rng = (*ctx->worker_ranges)[r];
+        const GpuShapeTriView& v   = (*ctx->views)[rng.view_index];
+        const Index*           idx = v.indices + static_cast<size_t>(rng.tri_begin) * 3;
+        const size_t           n   = static_cast<size_t>(rng.tri_end - rng.tri_begin) * 3;
+        if (has_tc && !has_vn) {
+            for (size_t i = 0; i < n; ++i) {
+                if (idx[i].texcoord_index != idx[i].position_index) {
+                    ok = 0u;
+                    break;
+                }
+            }
+        } else if (has_tc && has_vn) {
+            for (size_t i = 0; i < n; ++i) {
+                if (idx[i].texcoord_index != idx[i].position_index || idx[i].normal_index != idx[i].position_index) {
+                    ok = 0u;
+                    break;
+                }
+            }
+        } else if (has_vn) {
+            for (size_t i = 0; i < n; ++i) {
+                if (idx[i].normal_index != idx[i].position_index) {
+                    ok = 0u;
+                    break;
+                }
+            }
+        }
+    }
+    ctx->worker_ok[worker_id] = ok;
+}
+
+struct GpuMarkUsedCtx final {
+    const std::vector<GpuShapeTriView>* views{};
+    const std::vector<GpuCornerRange>*  worker_ranges{};
+    const std::vector<uint32_t>*        worker_range_off{};
+    size_t                              words_per_worker{};
+    uint64_t*                           bitsets{};
+};
+
+inline void GpuMarkUsedWorker(void* raw_ctx, size_t worker_id) noexcept
+{
+    auto*          ctx     = static_cast<GpuMarkUsedCtx*>(raw_ctx);
+    uint64_t*      bits    = ctx->bitsets + worker_id * ctx->words_per_worker;
+    const uint32_t r_begin = (*ctx->worker_range_off)[worker_id];
+    const uint32_t r_end   = (*ctx->worker_range_off)[worker_id + 1];
+    for (uint32_t r = r_begin; r < r_end; ++r) {
+        const GpuCornerRange&  rng = (*ctx->worker_ranges)[r];
+        const GpuShapeTriView& v   = (*ctx->views)[rng.view_index];
+        const Index*           idx = v.indices + static_cast<size_t>(rng.tri_begin) * 3;
+        const size_t           n   = static_cast<size_t>(rng.tri_end - rng.tri_begin) * 3;
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t p = static_cast<uint32_t>(idx[i].position_index);
+            bits[p >> 6] |= (1ULL << (p & 63u));
+        }
+    }
+}
+
+struct GpuWriteIdentityIdxCtx final {
+    const std::vector<GpuShapeTriView>* views{};
+    const std::vector<GpuCornerRange>*  worker_ranges{};
+    const std::vector<uint32_t>*        worker_range_off{};
+    const uint32_t*                     pos_to_vid{}; // nullptr => direct pos_index
+    uint32_t*                           out_u32{};
+    uint16_t*                           out_u16{};
+};
+
+inline void GpuWriteIdentityIdxWorker(void* raw_ctx, size_t worker_id) noexcept
+{
+    auto*           ctx     = static_cast<GpuWriteIdentityIdxCtx*>(raw_ctx);
+    const uint32_t* p2v     = ctx->pos_to_vid;
+    const uint32_t  r_begin = (*ctx->worker_range_off)[worker_id];
+    const uint32_t  r_end   = (*ctx->worker_range_off)[worker_id + 1];
+
+    for (uint32_t r = r_begin; r < r_end; ++r) {
+        const GpuCornerRange&  rng = (*ctx->worker_ranges)[r];
+        const GpuShapeTriView& v   = (*ctx->views)[rng.view_index];
+        const Index*           idx = v.indices;
+        if (v.is_uniform_submesh) {
+            const uint32_t out_off = (v.uniform_tri_base + rng.tri_begin) * 3u;
+            const Index*   src     = idx + static_cast<size_t>(rng.tri_begin) * 3;
+            const size_t   n       = static_cast<size_t>(rng.tri_end - rng.tri_begin) * 3;
+            if (ctx->out_u16 != nullptr) {
+                uint16_t* dst = ctx->out_u16 + out_off;
+                if (p2v == nullptr) {
+                    for (size_t i = 0; i < n; ++i) {
+                        dst[i] = static_cast<uint16_t>(src[i].position_index);
+                    }
+                } else {
+                    for (size_t i = 0; i < n; ++i) {
+                        dst[i] = static_cast<uint16_t>(p2v[static_cast<uint32_t>(src[i].position_index)]);
+                    }
+                }
+            } else {
+                uint32_t* dst = ctx->out_u32 + out_off;
+                if (p2v == nullptr) {
+                    for (size_t i = 0; i < n; ++i) {
+                        dst[i] = static_cast<uint32_t>(src[i].position_index);
+                    }
+                } else {
+                    for (size_t i = 0; i < n; ++i) {
+                        dst[i] = p2v[static_cast<uint32_t>(src[i].position_index)];
+                    }
+                }
+            }
+        } else {
+            const uint32_t* tri_dst = v.tri_dst.data();
+            for (uint32_t t = rng.tri_begin; t < rng.tri_end; ++t) {
+                const uint32_t out_base = tri_dst[t] * 3u;
+                const Index*   tri      = idx + static_cast<size_t>(t) * 3;
+                if (ctx->out_u16 != nullptr) {
+                    uint16_t* dst = ctx->out_u16 + out_base;
+                    if (p2v == nullptr) {
+                        dst[0] = static_cast<uint16_t>(tri[0].position_index);
+                        dst[1] = static_cast<uint16_t>(tri[1].position_index);
+                        dst[2] = static_cast<uint16_t>(tri[2].position_index);
+                    } else {
+                        dst[0] = static_cast<uint16_t>(p2v[static_cast<uint32_t>(tri[0].position_index)]);
+                        dst[1] = static_cast<uint16_t>(p2v[static_cast<uint32_t>(tri[1].position_index)]);
+                        dst[2] = static_cast<uint16_t>(p2v[static_cast<uint32_t>(tri[2].position_index)]);
+                    }
+                } else {
+                    uint32_t* dst = ctx->out_u32 + out_base;
+                    if (p2v == nullptr) {
+                        dst[0] = static_cast<uint32_t>(tri[0].position_index);
+                        dst[1] = static_cast<uint32_t>(tri[1].position_index);
+                        dst[2] = static_cast<uint32_t>(tri[2].position_index);
+                    } else {
+                        dst[0] = p2v[static_cast<uint32_t>(tri[0].position_index)];
+                        dst[1] = p2v[static_cast<uint32_t>(tri[1].position_index)];
+                        dst[2] = p2v[static_cast<uint32_t>(tri[2].position_index)];
+                    }
+                }
+            }
+        }
+    }
+}
+
 inline void GpuEmitVertsBucketsWorker(void* raw_ctx, size_t worker_id) noexcept
 {
     auto* ctx = static_cast<GpuEmitVertsCtx*>(raw_ctx);
@@ -13349,6 +13826,117 @@ inline void GpuEmitVertsBucketsWorker(void* raw_ctx, size_t worker_id) noexcept
     }
 }
 
+struct GpuSmoothNormCtx final {
+    const std::vector<GpuShapeTriView>* views{};
+    const float*                        src_pos{};
+    float*                              dst_norm{};
+    uint32_t                            num_positions{};
+    size_t                              num_workers{};
+};
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+inline void GpuSmoothNormAccumWorker(void* raw_ctx, size_t worker_id) noexcept
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    auto*          ctx    = static_cast<GpuSmoothNormCtx*>(raw_ctx);
+    const uint32_t total  = ctx->num_positions;
+    const uint32_t chunk  = (total + static_cast<uint32_t>(ctx->num_workers) - 1u) /
+                            static_cast<uint32_t>(ctx->num_workers);
+    const uint32_t p_lo   = static_cast<uint32_t>(worker_id) * chunk;
+    if (p_lo >= total) {
+        return;
+    }
+    const uint32_t p_hi   = std::min<uint32_t>(p_lo + chunk, total);
+    const uint32_t p_span = p_hi - p_lo;
+
+    const float* const src_pos = ctx->src_pos;
+    float* const       dst     = ctx->dst_norm;
+    const auto&        views   = *ctx->views;
+    for (size_t vi = 0; vi < views.size(); ++vi) {
+        const Index*   idx = views[vi].indices;
+        const uint32_t nt  = views[vi].tri_count;
+        for (uint32_t t = 0; t < nt; ++t) {
+            const uint32_t i0  = static_cast<uint32_t>(idx[t * 3u + 0u].position_index);
+            const uint32_t i1  = static_cast<uint32_t>(idx[t * 3u + 1u].position_index);
+            const uint32_t i2  = static_cast<uint32_t>(idx[t * 3u + 2u].position_index);
+            const bool     in0 = (i0 - p_lo) < p_span;
+            const bool     in1 = (i1 - p_lo) < p_span;
+            const bool     in2 = (i2 - p_lo) < p_span;
+            if (!(in0 || in1 || in2)) {
+                continue;
+            }
+            const float* p0  = src_pos + static_cast<size_t>(i0) * 3;
+            const float* p1  = src_pos + static_cast<size_t>(i1) * 3;
+            const float* p2  = src_pos + static_cast<size_t>(i2) * 3;
+            const float  e1x = p1[0] - p0[0];
+            const float  e1y = p1[1] - p0[1];
+            const float  e1z = p1[2] - p0[2];
+            const float  e2x = p2[0] - p0[0];
+            const float  e2y = p2[1] - p0[1];
+            const float  e2z = p2[2] - p0[2];
+            const float  cx  = e1y * e2z - e1z * e2y;
+            const float  cy  = e1z * e2x - e1x * e2z;
+            const float  cz  = e1x * e2y - e1y * e2x;
+            if (in0) {
+                float* n0 = dst + static_cast<size_t>(i0) * 3;
+                n0[0] += cx;
+                n0[1] += cy;
+                n0[2] += cz;
+            }
+            if (in1) {
+                float* n1 = dst + static_cast<size_t>(i1) * 3;
+                n1[0] += cx;
+                n1[1] += cy;
+                n1[2] += cz;
+            }
+            if (in2) {
+                float* n2 = dst + static_cast<size_t>(i2) * 3;
+                n2[0] += cx;
+                n2[1] += cy;
+                n2[2] += cz;
+            }
+        }
+    }
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+inline void GpuSmoothNormNormalizeWorker(void* raw_ctx, size_t worker_id) noexcept
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    auto*          ctx   = static_cast<GpuSmoothNormCtx*>(raw_ctx);
+    const uint32_t total = ctx->num_positions;
+    const uint32_t chunk = (total + static_cast<uint32_t>(ctx->num_workers) - 1u) /
+                           static_cast<uint32_t>(ctx->num_workers);
+    const uint32_t beg   = static_cast<uint32_t>(worker_id) * chunk;
+    if (beg >= total) {
+        return;
+    }
+    const uint32_t end = std::min<uint32_t>(beg + chunk, total);
+    float* const   dst = ctx->dst_norm;
+    for (uint32_t p = beg; p < end; ++p) {
+        float*      n    = dst + static_cast<size_t>(p) * 3;
+        const float len2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        if (len2 > 1e-20f) {
+            const float inv = 1.0f / std::sqrt(len2);
+            n[0] *= inv;
+            n[1] *= inv;
+            n[2] *= inv;
+        } else {
+            n[0] = 0.0f;
+            n[1] = 0.0f;
+            n[2] = 1.0f;
+        }
+    }
+}
+
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
@@ -13356,6 +13944,7 @@ inline void AccumulateSmoothNormals(
     const std::vector<GpuShapeTriView>& views,
     const float*                        src_pos,
     uint32_t                            num_positions,
+    size_t                              max_workers,
     std::vector<float>&                 out_normals)
 {
 #if defined(__clang__)
@@ -13363,6 +13952,27 @@ inline void AccumulateSmoothNormals(
 #endif
     out_normals.assign(static_cast<size_t>(num_positions) * 3, 0.0f);
     float* const dst = out_normals.data();
+
+    uint64_t total_tris = 0;
+    for (size_t vi = 0; vi < views.size(); ++vi) {
+        total_tris += views[vi].tri_count;
+    }
+
+    if (max_workers > 1u && total_tris >= 131072ULL && num_positions >= 65536u) {
+        const size_t acc_workers = std::min<size_t>(max_workers, size_t(8));
+        GpuSmoothNormCtx ctx{};
+        ctx.views         = &views;
+        ctx.src_pos       = src_pos;
+        ctx.dst_norm      = dst;
+        ctx.num_positions = num_positions;
+        ctx.num_workers   = acc_workers;
+        RunGpuWorkers(acc_workers, GpuSmoothNormAccumWorker, &ctx);
+
+        ctx.num_workers = max_workers;
+        RunGpuWorkers(max_workers, GpuSmoothNormNormalizeWorker, &ctx);
+        return;
+    }
+
     for (size_t vi = 0; vi < views.size(); ++vi) {
         const Index*   idx = views[vi].indices;
         const uint32_t nt  = views[vi].tri_count;
@@ -13542,30 +14152,33 @@ inline GpuMeshletBounds ComputeMeshletBounds(
     out.cone_apex[2] = cz;
 
     float    fnorm[256][3];
+    uint8_t  valid_p0[256];
     uint32_t valid_tris = 0;
     float    avg_x      = 0.0f;
     float    avg_y      = 0.0f;
     float    avg_z      = 0.0f;
 
     for (uint32_t t = 0; t < tri_count; ++t) {
-        const float* p0  = vpos[ml_tris[t * 3u + 0u]];
-        const float* p1  = vpos[ml_tris[t * 3u + 1u]];
-        const float* p2  = vpos[ml_tris[t * 3u + 2u]];
-        const float  e1x = p1[0] - p0[0];
-        const float  e1y = p1[1] - p0[1];
-        const float  e1z = p1[2] - p0[2];
-        const float  e2x = p2[0] - p0[0];
-        const float  e2y = p2[1] - p0[1];
-        const float  e2z = p2[2] - p0[2];
-        const float  nx  = e1y * e2z - e1z * e2y;
-        const float  ny  = e1z * e2x - e1x * e2z;
-        const float  nz  = e1x * e2y - e1y * e2x;
-        const float  l2  = nx * nx + ny * ny + nz * nz;
+        const uint8_t i0  = ml_tris[t * 3u + 0u];
+        const float*  p0  = vpos[i0];
+        const float*  p1  = vpos[ml_tris[t * 3u + 1u]];
+        const float*  p2  = vpos[ml_tris[t * 3u + 2u]];
+        const float   e1x = p1[0] - p0[0];
+        const float   e1y = p1[1] - p0[1];
+        const float   e1z = p1[2] - p0[2];
+        const float   e2x = p2[0] - p0[0];
+        const float   e2y = p2[1] - p0[1];
+        const float   e2z = p2[2] - p0[2];
+        const float   nx  = e1y * e2z - e1z * e2y;
+        const float   ny  = e1z * e2x - e1x * e2z;
+        const float   nz  = e1x * e2y - e1y * e2x;
+        const float   l2  = nx * nx + ny * ny + nz * nz;
         if (l2 > 1e-20f) {
-            const float inv         = 1.0f / std::sqrt(l2);
-            fnorm[valid_tris][0]    = nx * inv;
-            fnorm[valid_tris][1]    = ny * inv;
-            fnorm[valid_tris][2]    = nz * inv;
+            const float inv      = 1.0f / std::sqrt(l2);
+            fnorm[valid_tris][0] = nx * inv;
+            fnorm[valid_tris][1] = ny * inv;
+            fnorm[valid_tris][2] = nz * inv;
+            valid_p0[valid_tris] = i0;
             avg_x += fnorm[valid_tris][0];
             avg_y += fnorm[valid_tris][1];
             avg_z += fnorm[valid_tris][2];
@@ -13595,29 +14208,14 @@ inline GpuMeshletBounds ComputeMeshletBounds(
     }
 
     float max_apex_off = -FLT_MAX;
-    uint32_t vt_idx    = 0;
-    for (uint32_t t = 0; t < tri_count; ++t) {
-        const float* p0  = vpos[ml_tris[t * 3u + 0u]];
-        const float* p1  = vpos[ml_tris[t * 3u + 1u]];
-        const float* p2  = vpos[ml_tris[t * 3u + 2u]];
-        const float  e1x = p1[0] - p0[0];
-        const float  e1y = p1[1] - p0[1];
-        const float  e1z = p1[2] - p0[2];
-        const float  e2x = p2[0] - p0[0];
-        const float  e2y = p2[1] - p0[1];
-        const float  e2z = p2[2] - p0[2];
-        const float  nx  = e1y * e2z - e1z * e2y;
-        const float  ny  = e1z * e2x - e1x * e2z;
-        const float  nz  = e1x * e2y - e1y * e2x;
-        const float  l2  = nx * nx + ny * ny + nz * nz;
-        if (l2 > 1e-20f) {
-            const float* fn  = fnorm[vt_idx++];
-            const float  den = fn[0] * ax + fn[1] * ay + fn[2] * az;
-            const float  num = (cx - p0[0]) * fn[0] + (cy - p0[1]) * fn[1] + (cz - p0[2]) * fn[2];
-            const float  off = num / den;
-            if (off > max_apex_off) {
-                max_apex_off = off;
-            }
+    for (uint32_t t = 0; t < valid_tris; ++t) {
+        const float* p0  = vpos[valid_p0[t]];
+        const float* fn  = fnorm[t];
+        const float  den = fn[0] * ax + fn[1] * ay + fn[2] * az;
+        const float  num = (cx - p0[0]) * fn[0] + (cy - p0[1]) * fn[1] + (cz - p0[2]) * fn[2];
+        const float  off = num / den;
+        if (off > max_apex_off) {
+            max_apex_off = off;
         }
     }
 
@@ -13919,30 +14517,327 @@ inline GpuMesh MakeGpuOomResult() noexcept
     return err_mesh;
 }
 
+#if defined(RAPIDOBJ_X86_64)
+RAPIDOBJ_TARGET_AVX2 inline void ComputePositionsAabbChunkAVX2(
+    const float* positions,
+    uint32_t     beg,
+    uint32_t     end,
+    uint32_t     stride,
+    float        out_min[3],
+    float        out_max[3]) noexcept
+{
+    uint32_t v = beg;
+    if (stride == 4u && end - beg >= 2u) {
+        __m256 vmin = _mm256_set1_ps(FLT_MAX);
+        __m256 vmax = _mm256_set1_ps(-FLT_MAX);
+        for (; v + 2u <= end; v += 2u) {
+            const __m256 p = _mm256_loadu_ps(positions + static_cast<size_t>(v) * 4u);
+            vmin           = _mm256_min_ps(vmin, p);
+            vmax           = _mm256_max_ps(vmax, p);
+        }
+        alignas(32) float mn[8];
+        alignas(32) float mx[8];
+        _mm256_store_ps(mn, vmin);
+        _mm256_store_ps(mx, vmax);
+        for (int k = 0; k < 3; ++k) {
+            out_min[k] = mn[k] < mn[k + 4] ? mn[k] : mn[k + 4];
+            out_max[k] = mx[k] > mx[k + 4] ? mx[k] : mx[k + 4];
+        }
+    } else if (stride == 3u && end - beg >= 4u) {
+        // Load 4 vertices = 12 floats: [x0 y0 z0 x1 | y1 z1 x2 y2 | z2 x3 y3 z3]
+        // Use 4-wide SSE per-vertex (last lane ignored) with 2x unrolling
+        __m128 vmin0 = _mm_set1_ps(FLT_MAX);
+        __m128 vmax0 = _mm_set1_ps(-FLT_MAX);
+        __m128 vmin1 = vmin0;
+        __m128 vmax1 = vmax0;
+        for (; v + 2u < end; v += 2u) {
+            const __m128 p0 = _mm_loadu_ps(positions + static_cast<size_t>(v) * 3u);
+            const __m128 p1 = _mm_loadu_ps(positions + static_cast<size_t>(v + 1u) * 3u);
+            vmin0           = _mm_min_ps(vmin0, p0);
+            vmax0           = _mm_max_ps(vmax0, p0);
+            vmin1           = _mm_min_ps(vmin1, p1);
+            vmax1           = _mm_max_ps(vmax1, p1);
+        }
+        vmin0 = _mm_min_ps(vmin0, vmin1);
+        vmax0 = _mm_max_ps(vmax0, vmax1);
+        alignas(16) float mn[4];
+        alignas(16) float mx[4];
+        _mm_store_ps(mn, vmin0);
+        _mm_store_ps(mx, vmax0);
+        for (int k = 0; k < 3; ++k) {
+            out_min[k] = mn[k];
+            out_max[k] = mx[k];
+        }
+    } else {
+        out_min[0] = out_min[1] = out_min[2] = FLT_MAX;
+        out_max[0] = out_max[1] = out_max[2] = -FLT_MAX;
+    }
+
+    for (; v < end; ++v) {
+        const float* p = positions + static_cast<size_t>(v) * stride;
+        if (p[0] < out_min[0]) out_min[0] = p[0];
+        if (p[1] < out_min[1]) out_min[1] = p[1];
+        if (p[2] < out_min[2]) out_min[2] = p[2];
+        if (p[0] > out_max[0]) out_max[0] = p[0];
+        if (p[1] > out_max[1]) out_max[1] = p[1];
+        if (p[2] > out_max[2]) out_max[2] = p[2];
+    }
+}
+#endif
+
+inline void ComputePositionsAabbChunk(
+    const float* positions,
+    uint32_t     beg,
+    uint32_t     end,
+    uint32_t     stride,
+    float        out_min[3],
+    float        out_max[3]) noexcept
+{
+#if defined(RAPIDOBJ_X86_64)
+    if (end - beg >= 8u && GetCpuSimdLevel() >= 1) {
+        ComputePositionsAabbChunkAVX2(positions, beg, end, stride, out_min, out_max);
+        return;
+    }
+#elif defined(RAPIDOBJ_HAS_NEON)
+    uint32_t v = beg;
+    if (stride == 4u && end - beg >= 2u) {
+        float32x4_t vmin0 = vdupq_n_f32(FLT_MAX);
+        float32x4_t vmax0 = vdupq_n_f32(-FLT_MAX);
+        float32x4_t vmin1 = vmin0;
+        float32x4_t vmax1 = vmax0;
+        for (; v + 2u <= end; v += 2u) {
+            const float32x4_t p0 = vld1q_f32(positions + static_cast<size_t>(v) * 4u);
+            const float32x4_t p1 = vld1q_f32(positions + static_cast<size_t>(v + 1u) * 4u);
+            vmin0                = vminq_f32(vmin0, p0);
+            vmax0                = vmaxq_f32(vmax0, p0);
+            vmin1                = vminq_f32(vmin1, p1);
+            vmax1                = vmaxq_f32(vmax1, p1);
+        }
+        vmin0 = vminq_f32(vmin0, vmin1);
+        vmax0 = vmaxq_f32(vmax0, vmax1);
+        alignas(16) float mn[4];
+        alignas(16) float mx[4];
+        vst1q_f32(mn, vmin0);
+        vst1q_f32(mx, vmax0);
+        for (int k = 0; k < 3; ++k) {
+            out_min[k] = mn[k];
+            out_max[k] = mx[k];
+        }
+    } else if (stride == 3u && end - beg >= 4u) {
+        float32x4_t vmin0 = vdupq_n_f32(FLT_MAX);
+        float32x4_t vmax0 = vdupq_n_f32(-FLT_MAX);
+        float32x4_t vmin1 = vmin0;
+        float32x4_t vmax1 = vmax0;
+        for (; v + 2u < end; v += 2u) {
+            const float32x4_t p0 = vld1q_f32(positions + static_cast<size_t>(v) * 3u);
+            const float32x4_t p1 = vld1q_f32(positions + static_cast<size_t>(v + 1u) * 3u);
+            vmin0                = vminq_f32(vmin0, p0);
+            vmax0                = vmaxq_f32(vmax0, p0);
+            vmin1                = vminq_f32(vmin1, p1);
+            vmax1                = vmaxq_f32(vmax1, p1);
+        }
+        vmin0 = vminq_f32(vmin0, vmin1);
+        vmax0 = vmaxq_f32(vmax0, vmax1);
+        alignas(16) float mn[4];
+        alignas(16) float mx[4];
+        vst1q_f32(mn, vmin0);
+        vst1q_f32(mx, vmax0);
+        for (int k = 0; k < 3; ++k) {
+            out_min[k] = mn[k];
+            out_max[k] = mx[k];
+        }
+    } else {
+        out_min[0] = out_min[1] = out_min[2] = FLT_MAX;
+        out_max[0] = out_max[1] = out_max[2] = -FLT_MAX;
+    }
+    for (; v < end; ++v) {
+        const float* p = positions + static_cast<size_t>(v) * stride;
+        if (p[0] < out_min[0]) out_min[0] = p[0];
+        if (p[1] < out_min[1]) out_min[1] = p[1];
+        if (p[2] < out_min[2]) out_min[2] = p[2];
+        if (p[0] > out_max[0]) out_max[0] = p[0];
+        if (p[1] > out_max[1]) out_max[1] = p[1];
+        if (p[2] > out_max[2]) out_max[2] = p[2];
+    }
+    return;
+#endif
+    out_min[0] = out_min[1] = out_min[2] = FLT_MAX;
+    out_max[0] = out_max[1] = out_max[2] = -FLT_MAX;
+    for (uint32_t v = beg; v < end; ++v) {
+        const float* p = positions + static_cast<size_t>(v) * stride;
+        if (p[0] < out_min[0]) out_min[0] = p[0];
+        if (p[1] < out_min[1]) out_min[1] = p[1];
+        if (p[2] < out_min[2]) out_min[2] = p[2];
+        if (p[0] > out_max[0]) out_max[0] = p[0];
+        if (p[1] > out_max[1]) out_max[1] = p[1];
+        if (p[2] > out_max[2]) out_max[2] = p[2];
+    }
+}
+
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
-inline float ComputePositionsSphereRadius(
+inline float ComputePositionsRadius2Chunk(
     const float* positions,
-    uint32_t     vertex_count,
+    uint32_t     beg,
+    uint32_t     end,
     uint32_t     stride,
     const float  center[3]) noexcept
 {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-    float r2 = 0.0f;
-    for (uint32_t v = 0; v < vertex_count; ++v) {
+    const float cx = center[0];
+    const float cy = center[1];
+    const float cz = center[2];
+    float       r2 = 0.0f;
+    for (uint32_t v = beg; v < end; ++v) {
         const float* p  = positions + static_cast<size_t>(v) * stride;
-        const float  dx = p[0] - center[0];
-        const float  dy = p[1] - center[1];
-        const float  dz = p[2] - center[2];
+        const float  dx = p[0] - cx;
+        const float  dy = p[1] - cy;
+        const float  dz = p[2] - cz;
         const float  d2 = dx * dx + dy * dy + dz * dz;
         if (d2 > r2) {
             r2 = d2;
         }
     }
+    return r2;
+}
+
+struct GpuPosBoundsCtx final {
+    const float* positions{};
+    uint32_t     vertex_count{};
+    uint32_t     stride{ 3 };
+    size_t       num_workers{};
+    float        center[3]{};
+    float*       w_min{}; // [num_workers * 3]
+    float*       w_max{}; // [num_workers * 3]
+    float*       w_r2{};  // [num_workers]
+};
+
+inline void GpuPosAabbWorker(void* raw_ctx, size_t worker_id) noexcept
+{
+    auto*          ctx   = static_cast<GpuPosBoundsCtx*>(raw_ctx);
+    const uint32_t total = ctx->vertex_count;
+    const uint32_t chunk = (total + static_cast<uint32_t>(ctx->num_workers) - 1u) /
+                           static_cast<uint32_t>(ctx->num_workers);
+    const uint32_t beg   = static_cast<uint32_t>(worker_id) * chunk;
+    float*         mn    = ctx->w_min + worker_id * 3u;
+    float*         mx    = ctx->w_max + worker_id * 3u;
+    if (beg >= total) {
+        mn[0] = mn[1] = mn[2] = FLT_MAX;
+        mx[0] = mx[1] = mx[2] = -FLT_MAX;
+        return;
+    }
+    const uint32_t end = std::min<uint32_t>(beg + chunk, total);
+    ComputePositionsAabbChunk(ctx->positions, beg, end, ctx->stride, mn, mx);
+}
+
+inline void GpuPosRad2Worker(void* raw_ctx, size_t worker_id) noexcept
+{
+    auto*          ctx   = static_cast<GpuPosBoundsCtx*>(raw_ctx);
+    const uint32_t total = ctx->vertex_count;
+    const uint32_t chunk = (total + static_cast<uint32_t>(ctx->num_workers) - 1u) /
+                           static_cast<uint32_t>(ctx->num_workers);
+    const uint32_t beg   = static_cast<uint32_t>(worker_id) * chunk;
+    if (beg >= total) {
+        ctx->w_r2[worker_id] = 0.0f;
+        return;
+    }
+    const uint32_t end   = std::min<uint32_t>(beg + chunk, total);
+    ctx->w_r2[worker_id] = ComputePositionsRadius2Chunk(ctx->positions, beg, end, ctx->stride, ctx->center);
+}
+
+inline float ComputePositionsSphereRadius(
+    const float* positions,
+    uint32_t     vertex_count,
+    uint32_t     stride,
+    const float  center[3],
+    size_t       max_workers = 1u)
+{
+    if (vertex_count == 0) {
+        return 0.0f;
+    }
+    if (max_workers <= 1u || vertex_count < 65536u) {
+        return std::sqrt(ComputePositionsRadius2Chunk(positions, 0u, vertex_count, stride, center));
+    }
+    const size_t       nw = std::min<size_t>(max_workers, static_cast<size_t>(vertex_count / 32768u));
+    std::vector<float> w_r2(nw, 0.0f);
+    GpuPosBoundsCtx    ctx{};
+    ctx.positions    = positions;
+    ctx.vertex_count = vertex_count;
+    ctx.stride       = stride;
+    ctx.num_workers  = nw;
+    ctx.center[0]    = center[0];
+    ctx.center[1]    = center[1];
+    ctx.center[2]    = center[2];
+    ctx.w_r2         = w_r2.data();
+    RunGpuWorkers(nw, GpuPosRad2Worker, &ctx);
+    float r2 = 0.0f;
+    for (size_t w = 0; w < nw; ++w) {
+        if (w_r2[w] > r2) {
+            r2 = w_r2[w];
+        }
+    }
     return std::sqrt(r2);
+}
+
+inline GpuBounds ComputePositionsBoundsParallel(
+    const float* positions,
+    uint32_t     vertex_count,
+    uint32_t     stride,
+    size_t       max_workers)
+{
+    GpuBounds b{};
+    if (vertex_count == 0) {
+        return b;
+    }
+    const size_t nw = (max_workers > 1u && vertex_count >= 65536u)
+                          ? std::min<size_t>(max_workers, static_cast<size_t>(vertex_count / 32768u))
+                          : size_t(1);
+    if (nw == 1u) {
+        ComputePositionsAabbChunk(positions, 0u, vertex_count, stride, b.aabb_min, b.aabb_max);
+        b.sphere_center[0] = 0.5f * (b.aabb_min[0] + b.aabb_max[0]);
+        b.sphere_center[1] = 0.5f * (b.aabb_min[1] + b.aabb_max[1]);
+        b.sphere_center[2] = 0.5f * (b.aabb_min[2] + b.aabb_max[2]);
+        b.sphere_radius = std::sqrt(ComputePositionsRadius2Chunk(positions, 0u, vertex_count, stride, b.sphere_center));
+        return b;
+    }
+
+    std::vector<float> w_min(nw * 3u, FLT_MAX);
+    std::vector<float> w_max(nw * 3u, -FLT_MAX);
+    std::vector<float> w_r2(nw, 0.0f);
+    GpuPosBoundsCtx    ctx{};
+    ctx.positions    = positions;
+    ctx.vertex_count = vertex_count;
+    ctx.stride       = stride;
+    ctx.num_workers  = nw;
+    ctx.w_min        = w_min.data();
+    ctx.w_max        = w_max.data();
+    ctx.w_r2         = w_r2.data();
+    RunGpuWorkers(nw, GpuPosAabbWorker, &ctx);
+
+    b.aabb_min[0] = b.aabb_min[1] = b.aabb_min[2] = FLT_MAX;
+    b.aabb_max[0] = b.aabb_max[1] = b.aabb_max[2] = -FLT_MAX;
+    for (size_t w = 0; w < nw; ++w) {
+        for (int k = 0; k < 3; ++k) {
+            if (w_min[w * 3u + k] < b.aabb_min[k]) b.aabb_min[k] = w_min[w * 3u + k];
+            if (w_max[w * 3u + k] > b.aabb_max[k]) b.aabb_max[k] = w_max[w * 3u + k];
+        }
+    }
+    b.sphere_center[0] = ctx.center[0] = 0.5f * (b.aabb_min[0] + b.aabb_max[0]);
+    b.sphere_center[1] = ctx.center[1] = 0.5f * (b.aabb_min[1] + b.aabb_max[1]);
+    b.sphere_center[2] = ctx.center[2] = 0.5f * (b.aabb_min[2] + b.aabb_max[2]);
+    RunGpuWorkers(nw, GpuPosRad2Worker, &ctx);
+
+    float r2 = 0.0f;
+    for (size_t w = 0; w < nw; ++w) {
+        if (w_r2[w] > r2) {
+            r2 = w_r2[w];
+        }
+    }
+    b.sphere_radius = std::sqrt(r2);
+    return b;
 }
 
 inline GpuMesh BuildGpuMesh(const Result& result, const GpuMeshOptions& options)
@@ -14142,7 +15037,7 @@ inline GpuMesh BuildGpuMesh(const Result& result, const GpuMeshOptions& options)
     const bool         has_colors      = !result.attributes.colors.empty();
     std::vector<float> gen_normals;
     if (has_gen_normals) {
-        AccumulateSmoothNormals(views, result.attributes.positions.data(), num_positions, gen_normals);
+        AccumulateSmoothNormals(views, result.attributes.positions.data(), num_positions, max_workers, gen_normals);
     }
 
     const BufferAllocator* user_alloc = options.allocator ? &options.allocator : nullptr;
@@ -14320,6 +15215,172 @@ inline GpuMesh BuildGpuMesh(const Result& result, const GpuMeshOptions& options)
             }
         }
 
+        // Fast 1:1 Identity Index Path: if every corner has tc==pos (when has_tc) and vn==pos (when has_src_normals),
+        // bypass all 64-bucket scatter/dedup passes completely (100% deterministic in ascending position_index order).
+        bool identity_done = false;
+        {
+            const size_t tc_count         = result.attributes.texcoords.size() / 2u;
+            const size_t vn_count         = result.attributes.normals.size() / 3u;
+            const size_t words_per_worker = (static_cast<size_t>(num_positions) + 63u) / 64u;
+            const bool   can_check_id =
+                (!has_texcoords || tc_count >= num_positions) &&
+                (!has_src_normals || vn_count >= num_positions) &&
+                (num_workers * words_per_worker * sizeof(uint64_t) <= 64_MiB);
+            if (can_check_id) {
+                std::vector<uint8_t> worker_ok(num_workers, 1u);
+                if (has_texcoords || has_src_normals) {
+                    GpuCheckIdentityCtx id_ctx{};
+                    id_ctx.views            = &views;
+                    id_ctx.worker_ranges    = &worker_ranges;
+                    id_ctx.worker_range_off = &worker_range_off;
+                    id_ctx.has_tc           = has_texcoords;
+                    id_ctx.has_src_norm     = has_src_normals;
+                    id_ctx.worker_ok        = worker_ok.data();
+                    RunGpuWorkers(num_workers, GpuCheckIdentityWorker, &id_ctx);
+                }
+                bool all_id = true;
+                for (size_t w = 0; w < num_workers; ++w) {
+                    if (worker_ok[w] == 0u) {
+                        all_id = false;
+                        break;
+                    }
+                }
+                if (all_id) {
+                    std::vector<uint64_t> bitsets(num_workers * words_per_worker, 0ULL);
+                    {
+                        GpuMarkUsedCtx mctx{};
+                        mctx.views            = &views;
+                        mctx.worker_ranges    = &worker_ranges;
+                        mctx.worker_range_off = &worker_range_off;
+                        mctx.words_per_worker = words_per_worker;
+                        mctx.bitsets          = bitsets.data();
+                        RunGpuWorkers(num_workers, GpuMarkUsedWorker, &mctx);
+                    }
+                    uint64_t* used_bits  = bitsets.data();
+                    uint32_t  used_count = 0;
+                    for (size_t wi = 0; wi < words_per_worker; ++wi) {
+                        uint64_t acc = used_bits[wi];
+                        for (size_t w = 1; w < num_workers; ++w) {
+                            acc |= bitsets[w * words_per_worker + wi];
+                        }
+                        used_bits[wi] = acc;
+                        used_count += static_cast<uint32_t>(PopCount64(acc));
+                    }
+
+                    const uint32_t vcount = used_count;
+                    gpu.vertex_count      = vcount;
+                    gpu.index_count       = total_corners;
+
+                    std::vector<uint32_t> pos_to_vid;
+                    std::vector<uint32_t> vid_to_pos;
+                    if (used_count < num_positions) {
+                        pos_to_vid.resize(num_positions, 0u);
+                        vid_to_pos.resize(used_count, 0u);
+                        uint32_t next_vid = 0;
+                        for (size_t wi = 0; wi < words_per_worker; ++wi) {
+                            uint64_t bits = used_bits[wi];
+                            const uint32_t base_p = static_cast<uint32_t>(wi << 6);
+                            while (bits != 0ULL) {
+                                const uint32_t bit = CountTrailingZeros64(bits);
+                                bits &= (bits - 1ULL);
+                                const uint32_t p = base_p + bit;
+                                pos_to_vid[p]        = next_vid;
+                                vid_to_pos[next_vid] = p;
+                                ++next_vid;
+                            }
+                        }
+                    }
+                    bitsets.clear();
+                    bitsets.shrink_to_fit();
+
+                    const bool use_u16 = options.prefer_uint16_indices && (vcount <= 65535u);
+                    if (use_u16) {
+                        gpu.indices16 =
+                            AllocateFastArray<uint16_t>(total_corners, BufferKind::GpuIndices, user_alloc, &alloc_oom);
+                    } else {
+                        gpu.indices32 =
+                            AllocateFastArray<uint32_t>(total_corners, BufferKind::GpuIndices, user_alloc, &alloc_oom);
+                    }
+                    gpu.positions = AllocateFastArray<float>(
+                        static_cast<size_t>(vcount) * gpu.position_stride_floats,
+                        BufferKind::GpuPositions,
+                        user_alloc,
+                        &alloc_oom);
+                    if (has_normals) {
+                        if (options.normal_format == GpuNormalFormat::Float3) {
+                            gpu.normals_f32 = AllocateFastArray<float>(
+                                static_cast<size_t>(vcount) * 3, BufferKind::GpuNormals, user_alloc, &alloc_oom);
+                        } else {
+                            gpu.normals_oct16 = AllocateFastArray<int16_t>(
+                                static_cast<size_t>(vcount) * 2, BufferKind::GpuNormals, user_alloc, &alloc_oom);
+                        }
+                    }
+                    if (has_texcoords) {
+                        if (options.texcoord_format == GpuTexcoordFormat::Float2) {
+                            gpu.texcoords_f32 = AllocateFastArray<float>(
+                                static_cast<size_t>(vcount) * 2, BufferKind::GpuTexcoords, user_alloc, &alloc_oom);
+                        } else {
+                            gpu.texcoords_f16 = AllocateFastArray<uint16_t>(
+                                static_cast<size_t>(vcount) * 2, BufferKind::GpuTexcoords, user_alloc, &alloc_oom);
+                        }
+                    }
+                    if (has_colors) {
+                        if (options.color_format == GpuColorFormat::Float3) {
+                            gpu.colors_f32 = AllocateFastArray<float>(
+                                static_cast<size_t>(vcount) * 3, BufferKind::GpuColors, user_alloc, &alloc_oom);
+                        } else {
+                            gpu.colors_rgba8 = AllocateFastArray<uint8_t>(
+                                static_cast<size_t>(vcount) * 4, BufferKind::GpuColors, user_alloc, &alloc_oom);
+                        }
+                    }
+                    if (RAPIDOBJ_UNLIKELY(alloc_oom)) {
+                        return MakeGpuOomResult();
+                    }
+
+                    {
+                        GpuWriteIdentityIdxCtx wctx{};
+                        wctx.views            = &views;
+                        wctx.worker_ranges    = &worker_ranges;
+                        wctx.worker_range_off = &worker_range_off;
+                        wctx.pos_to_vid       = pos_to_vid.empty() ? nullptr : pos_to_vid.data();
+                        wctx.out_u32          = gpu.indices32.data();
+                        wctx.out_u16          = gpu.indices16.data();
+                        RunGpuWorkers(num_workers, GpuWriteIdentityIdxWorker, &wctx);
+                    }
+                    pos_to_vid.clear();
+                    pos_to_vid.shrink_to_fit();
+
+                    {
+                        GpuEmitContiguousCtx ectx{};
+                        ectx.src_pos        = result.attributes.positions.data();
+                        ectx.src_norm       = has_gen_normals ? gen_normals.data() : result.attributes.normals.data();
+                        ectx.src_tc         = result.attributes.texcoords.data();
+                        ectx.src_col        = result.attributes.colors.data();
+                        ectx.has_norm       = has_normals;
+                        ectx.has_tc         = has_texcoords;
+                        ectx.has_col        = has_colors;
+                        ectx.norm_fmt       = options.normal_format;
+                        ectx.tc_fmt         = options.texcoord_format;
+                        ectx.col_fmt        = options.color_format;
+                        ectx.pos_stride     = gpu.position_stride_floats;
+                        ectx.dst_pos        = gpu.positions.data();
+                        ectx.dst_norm_f32   = gpu.normals_f32.data();
+                        ectx.dst_norm_oct16 = gpu.normals_oct16.data();
+                        ectx.dst_tc_f32     = gpu.texcoords_f32.data();
+                        ectx.dst_tc_f16     = gpu.texcoords_f16.data();
+                        ectx.dst_col_f32    = gpu.colors_f32.data();
+                        ectx.dst_col_rgba8  = gpu.colors_rgba8.data();
+                        ectx.vid_to_pos     = vid_to_pos.empty() ? nullptr : vid_to_pos.data();
+                        ectx.vertex_count   = vcount;
+                        ectx.num_workers    = num_workers;
+                        RunGpuWorkers(num_workers, GpuEmitContiguousWorker, &ectx);
+                    }
+                    identity_done = true;
+                }
+            }
+        }
+
+        if (!identity_done) {
         // Pass 1: Parallel bucket count
         std::vector<uint32_t> worker_counts(num_workers * kGpuNumBucketsMax, 0u);
         {
@@ -14343,7 +15404,7 @@ inline GpuMesh BuildGpuMesh(const Result& result, const GpuMeshOptions& options)
             bucket_totals[b] = sum;
         }
 
-        // Determine bounded-RAM super-passes (keep scratch scatter + local_vids <= ~200 MiB)
+        // Determine bounded-RAM super-passes (keep scratch scatter + local_vids <= ~200 MiB for L3/TLB & low-RAM)
         const size_t   avail_ram      = QueryAvailableMemoryBytes();
         const size_t   scratch_budget = std::min<size_t>(std::max<size_t>(avail_ram / 8, 64_MiB), 200_MiB);
         const uint32_t max_entries    = static_cast<uint32_t>(scratch_budget / (sizeof(GpuCornerEntry) + sizeof(uint32_t)));
@@ -14404,11 +15465,21 @@ inline GpuMesh BuildGpuMesh(const Result& result, const GpuMeshOptions& options)
         std::memset(bucket_vtx_off, 0, sizeof(bucket_vtx_off));
         uint32_t running_vtx = 0;
 
-        // Reusable pass buffers (freed right after loop before final SoA vertex allocation)
+        // Reusable pass buffers (uninitialized Array<T> avoids single-threaded memset; freed before final SoA alloc)
         {
-            std::vector<GpuCornerEntry> scatter_buf;
-            std::vector<uint32_t>       local_vids;
-            std::vector<uint32_t>       write_off(num_workers * kGpuNumBucketsMax, 0u);
+            uint32_t max_pass_total = 0;
+            for (size_t p_idx = 0; p_idx + 1 < pass_bounds.size(); ++p_idx) {
+                uint32_t pt = 0;
+                for (uint32_t b = pass_bounds[p_idx]; b < pass_bounds[p_idx + 1]; ++b) {
+                    pt += bucket_totals[b];
+                }
+                if (pt > max_pass_total) {
+                    max_pass_total = pt;
+                }
+            }
+            Array<GpuCornerEntry> scatter_buf(max_pass_total);
+            Array<uint32_t>       local_vids(max_pass_total);
+            std::vector<uint32_t> write_off(num_workers * kGpuNumBucketsMax, 0u);
 
             for (size_t p_idx = 0; p_idx + 1 < pass_bounds.size(); ++p_idx) {
                 const uint32_t b_lo = pass_bounds[p_idx];
@@ -14429,8 +15500,6 @@ inline GpuMesh BuildGpuMesh(const Result& result, const GpuMeshOptions& options)
                 if (pass_total == 0) {
                     continue;
                 }
-                scatter_buf.resize(pass_total);
-                local_vids.resize(pass_total);
 
                 // Pass 2: Parallel scatter into bucket ranges (strictly ordered per bucket!)
                 {
@@ -14596,12 +15665,19 @@ inline GpuMesh BuildGpuMesh(const Result& result, const GpuMeshOptions& options)
         emit.num_buckets    = num_buckets;
         emit.num_workers    = num_workers;
         RunGpuWorkers(num_workers, GpuEmitVertsBucketsWorker, &emit);
+        } // end if (!identity_done)
     }
 
     // Phase 4: Submesh & global bounds
     const uint32_t* const idx32_ptr = gpu.indices32.empty() ? nullptr : gpu.indices32.data();
     const uint16_t* const idx16_ptr = gpu.indices16.empty() ? nullptr : gpu.indices16.data();
-    {
+    if (gpu.submeshes.size() == 1u) {
+        // Every vertex in gpu.positions is referenced by the sole submesh -> linear SIMD parallel bounds!
+        const GpuBounds gb       = ComputePositionsBoundsParallel(
+            gpu.positions.data(), gpu.vertex_count, gpu.position_stride_floats, max_workers);
+        gpu.submeshes[0].bounds  = gb;
+        gpu.bounds               = gb;
+    } else if (!gpu.submeshes.empty()) {
         const size_t b_workers = std::min<size_t>(max_workers, gpu.submeshes.size());
         GpuSubmeshBoundsCtx bctx{};
         bctx.positions   = gpu.positions.data();
@@ -14612,22 +15688,20 @@ inline GpuMesh BuildGpuMesh(const Result& result, const GpuMeshOptions& options)
         bctx.num_workers = b_workers;
         RunGpuWorkers(b_workers, GpuSubmeshBoundsWorker, &bctx);
 
-        if (!gpu.submeshes.empty()) {
-            GpuBounds gb = gpu.submeshes[0].bounds;
-            for (size_t i = 1; i < gpu.submeshes.size(); ++i) {
-                const GpuBounds& sb = gpu.submeshes[i].bounds;
-                for (int k = 0; k < 3; ++k) {
-                    if (sb.aabb_min[k] < gb.aabb_min[k]) gb.aabb_min[k] = sb.aabb_min[k];
-                    if (sb.aabb_max[k] > gb.aabb_max[k]) gb.aabb_max[k] = sb.aabb_max[k];
-                }
+        GpuBounds gb = gpu.submeshes[0].bounds;
+        for (size_t i = 1; i < gpu.submeshes.size(); ++i) {
+            const GpuBounds& sb = gpu.submeshes[i].bounds;
+            for (int k = 0; k < 3; ++k) {
+                if (sb.aabb_min[k] < gb.aabb_min[k]) gb.aabb_min[k] = sb.aabb_min[k];
+                if (sb.aabb_max[k] > gb.aabb_max[k]) gb.aabb_max[k] = sb.aabb_max[k];
             }
-            gb.sphere_center[0] = 0.5f * (gb.aabb_min[0] + gb.aabb_max[0]);
-            gb.sphere_center[1] = 0.5f * (gb.aabb_min[1] + gb.aabb_max[1]);
-            gb.sphere_center[2] = 0.5f * (gb.aabb_min[2] + gb.aabb_max[2]);
-            gb.sphere_radius    = ComputePositionsSphereRadius(
-                gpu.positions.data(), gpu.vertex_count, gpu.position_stride_floats, gb.sphere_center);
-            gpu.bounds = gb;
         }
+        gb.sphere_center[0] = 0.5f * (gb.aabb_min[0] + gb.aabb_max[0]);
+        gb.sphere_center[1] = 0.5f * (gb.aabb_min[1] + gb.aabb_max[1]);
+        gb.sphere_center[2] = 0.5f * (gb.aabb_min[2] + gb.aabb_max[2]);
+        gb.sphere_radius    = ComputePositionsSphereRadius(
+            gpu.positions.data(), gpu.vertex_count, gpu.position_stride_floats, gb.sphere_center, max_workers);
+        gpu.bounds = gb;
     }
 
     // Phase 5: Optional deterministic parallel meshlet generation (VK_EXT_mesh_shader / Metal 4)

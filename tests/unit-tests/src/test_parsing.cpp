@@ -1712,6 +1712,92 @@ TEST_CASE("rapidobj::BuildGpuMesh")
         CHECK(std::memcmp(&g1.bounds, &g4.bounds, sizeof(GpuBounds)) == 0);
     }
 
+    SUBCASE("1:1 identity fast path (>65536 positions, full and compacted) + parallel smooth normals + F16C bit-exactness")
+    {
+        const uint32_t P = 70000;
+        const uint32_t T = 70000;
+        Result         synth{};
+        synth.attributes.positions = Array<float>(static_cast<size_t>(P) * 3);
+        synth.attributes.texcoords = Array<float>(static_cast<size_t>(P) * 2);
+        for (uint32_t i = 0; i < P; ++i) {
+            synth.attributes.positions[i * 3u + 0u] = static_cast<float>(i & 255u) * 0.1f;
+            synth.attributes.positions[i * 3u + 1u] = static_cast<float>((i >> 8) & 255u) * 0.1f;
+            synth.attributes.positions[i * 3u + 2u] = static_cast<float>(i % 17u) * 0.05f;
+            synth.attributes.texcoords[i * 2u + 0u] = static_cast<float>(i & 127u) / 127.0f;
+            synth.attributes.texcoords[i * 2u + 1u] = (i == 13u) ? -0.0f : (static_cast<float>((i >> 7) & 127u) / 127.0f);
+        }
+
+        // Case A: Full 1:1 (all P positions referenced, tc == pos, no src normals -> parallel smooth normals!)
+        Shape sh{};
+        sh.name                   = "id_full";
+        sh.mesh.indices           = Array<Index>(static_cast<size_t>(T) * 3);
+        sh.mesh.num_face_vertices = Array<uint8_t>(T);
+        for (uint32_t t = 0; t < T; ++t) {
+            const int v0                 = static_cast<int>(t);
+            const int v1                 = static_cast<int>((t + 1u) % P);
+            const int v2                 = static_cast<int>((t + 129u) % P);
+            sh.mesh.indices[t * 3u + 0u] = Index{ v0, v0, -1 };
+            sh.mesh.indices[t * 3u + 1u] = Index{ v1, v1, -1 };
+            sh.mesh.indices[t * 3u + 2u] = Index{ v2, v2, -1 };
+            sh.mesh.num_face_vertices[t] = 3u;
+        }
+        synth.shapes.push_back(std::move(sh));
+
+        GpuMeshOptions opts1{};
+        opts1.normal_format               = GpuNormalFormat::OctahedralS16;
+        opts1.texcoord_format             = GpuTexcoordFormat::Float16x2;
+        opts1.generate_normals_if_missing = true;
+        opts1.pad_positions_to_vec4       = true;
+        opts1.build_meshlets              = true;
+        opts1.max_threads                 = 1;
+
+        GpuMeshOptions opts4 = opts1;
+        opts4.max_threads    = 4;
+
+        auto g1 = rapidobj::BuildGpuMesh(synth, opts1);
+        auto g4 = rapidobj::BuildGpuMesh(synth, opts4);
+        REQUIRE(!g1.error);
+        REQUIRE(!g4.error);
+        CHECK(g1.vertex_count == P);
+        CHECK(g1.vertex_count == g4.vertex_count);
+        CHECK(g1.index_count == static_cast<size_t>(T) * 3);
+        CHECK(PodArraysEqual(g1.positions, g4.positions));
+        CHECK(PodArraysEqual(g1.normals_oct16, g4.normals_oct16));
+        CHECK(PodArraysEqual(g1.texcoords_f16, g4.texcoords_f16));
+        CHECK(PodArraysEqual(g1.indices32, g4.indices32));
+        CHECK(PodArraysEqual(g1.meshlets, g4.meshlets));
+        CHECK(PodArraysEqual(g1.meshlet_bounds, g4.meshlet_bounds));
+        CHECK(std::memcmp(&g1.bounds, &g4.bounds, sizeof(GpuBounds)) == 0);
+        // Verify hardware F16C / NEON matches scalar Float32ToFloat16Bits bit-for-bit!
+        for (uint32_t i = 0; i < 256u; ++i) {
+            CHECK(g4.texcoords_f16[i * 2u + 0u] == rapidobj::detail::Float32ToFloat16Bits(synth.attributes.texcoords[i * 2u + 0u]));
+            CHECK(g4.texcoords_f16[i * 2u + 1u] == rapidobj::detail::Float32ToFloat16Bits(synth.attributes.texcoords[i * 2u + 1u]));
+        }
+
+        // Case B: Compacted 1:1 (only first 66000 positions referenced -> unreferenced positions stripped)
+        synth.shapes[0].mesh.indices           = Array<Index>(static_cast<size_t>(66000) * 3);
+        synth.shapes[0].mesh.num_face_vertices = Array<uint8_t>(66000);
+        for (uint32_t t = 0; t < 66000u; ++t) {
+            const int v0                                = static_cast<int>(t);
+            const int v1                                = static_cast<int>((t + 1u) % 66000u);
+            const int v2                                = static_cast<int>((t + 17u) % 66000u);
+            synth.shapes[0].mesh.indices[t * 3u + 0u]   = Index{ v0, v0, -1 };
+            synth.shapes[0].mesh.indices[t * 3u + 1u]   = Index{ v1, v1, -1 };
+            synth.shapes[0].mesh.indices[t * 3u + 2u]   = Index{ v2, v2, -1 };
+            synth.shapes[0].mesh.num_face_vertices[t]   = 3u;
+        }
+        auto gc1 = rapidobj::BuildGpuMesh(synth, opts1);
+        auto gc4 = rapidobj::BuildGpuMesh(synth, opts4);
+        REQUIRE(!gc1.error);
+        REQUIRE(!gc4.error);
+        CHECK(gc1.vertex_count == 66000u);
+        CHECK(PodArraysEqual(gc1.positions, gc4.positions));
+        CHECK(PodArraysEqual(gc1.normals_oct16, gc4.normals_oct16));
+        CHECK(PodArraysEqual(gc1.texcoords_f16, gc4.texcoords_f16));
+        CHECK(PodArraysEqual(gc1.indices32, gc4.indices32));
+        CHECK(std::memcmp(&gc1.bounds, &gc4.bounds, sizeof(GpuBounds)) == 0);
+    }
+
     SUBCASE("custom BufferAllocator covers all Gpu* BufferKinds with 16B alignment, zero leaks, and clean OOM")
     {
         const std::string obj = MakeRichSampleObj(false);
