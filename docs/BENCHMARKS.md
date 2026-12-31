@@ -85,16 +85,16 @@ Without WSL2's virtual disk write ceiling, `WriteFile` scales directly with NVMe
 
 ---
 
-## 2. `BuildGpuMesh` Performance (Windows, Ryzen 9 5950X, Clang 20)
+## 2. `BuildGpuMesh` Performance (Wave 6A — Ryzen 9 5950X, Clang 20)
 
-Building deduplicated compact SoA buffers (`OctahedralS16` normals + `Float16x2` UVs + material submeshes + bounds) and optional `64v/124t` meshlets + backface culling cones into a zero-free GPU bump arena:
+Building deduplicated compact SoA buffers (`OctahedralS16` normals + hardware F16C/NEON `Float16x2` UVs + material submeshes + parallel SIMD bounds) and optional `64v/124t` meshlets + backface culling cones into a zero-free GPU bump arena:
 
 | Dataset | Output Vertices / Tris | Compact SoA (`BuildGpuMesh`) | Compact SoA + Meshlets (`64v/124t`) | Output VRAM Footprint |
 |---|---:|---:|---:|---:|
-| `sponza.obj` (Apple M4 / Zen 4) | 61.4K v / 66.5K tri | **1.58 ms** (M4) / **1.41 ms** (Zen 4) | **4.75 ms** (M4) / **6.36 ms** (Zen 4) | 1.3 MiB (1.9 MiB w/ meshlets) |
-| `20210601-ME-500K.obj` | 456.5K v / 499.2K tri | **19.84 ms** (25.2M tri/s) | **42.49 ms** (15,491 meshlets) | 12.7 MiB (18.6 MiB w/ meshlets) |
-| `ME_MLT_TEXTURES_9UDIM.obj` | 9.96M v / 11.45M tri | **468.16 ms** (24.5M tri/s) | **753.14 ms** (428,022 meshlets) | 283.0 MiB (440.2 MiB w/ meshlets) |
-| `ME_MLT_TEXTURES_9UDIM_U.obj` | 11.75M v / 16.00M tri | **586.66 ms** (27.3M tri/s) | **964.21 ms** (587,413 meshlets) | 362.5 MiB (579.0 MiB w/ meshlets) |
+| `sponza.obj` (Apple M4 / Zen 4) | 61.4K v / 66.5K tri | **1.55 ms** (M4) / **1.37 ms** (Zen 4) | **5.44 ms** (M4) / **6.28 ms** (Zen 4) | 1.3 MiB (1.9 MiB w/ meshlets) |
+| `20210601-ME-500K.obj` (UV-seam dedup) | 456.5K v / 499.2K tri | **11.59 ms** (43.1M tri/s) | **39.29 ms** (15,491 meshlets) | 12.7 MiB (18.6 MiB w/ meshlets) |
+| `ME_MLT_TEXTURES_9UDIM.obj` (UV-seam dedup) | 9.96M v / 11.45M tri | **316.96 ms** (36.1M tri/s) | **628.97 ms** (428,022 meshlets) | 283.0 MiB (440.2 MiB w/ meshlets) |
+| `ME_MLT_TEXTURES_9UDIM_U.obj` (1:1 identity) | 11.75M v / 16.00M tri | **160.38 ms** (**99.8M tri/s**) | **706.80 ms** (587,413 meshlets) | 362.5 MiB (579.0 MiB w/ meshlets) |
 
 ---
 

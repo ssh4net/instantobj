@@ -101,7 +101,7 @@ Compile with `-std=c++17` (or `-std=c++20` / `/std:c++17`). On Linux, link `-pth
 g++ -std=c++17 -O3 my_src.cpp -pthread -o my_app
 ```
 
-> **Note:** On x86-64, hot Pass 1 scanning, non-temporal streaming stores, and triangulation checks use runtime CPUID/XGETBV dispatch to automatically select AVX-512BW or AVX2 even in portable builds without `-march=native`. Compiling with `-march=native` (or `/arch:AVX2`) additionally accelerates compile-time SIMD helpers such as `NonDigitMask64` and `FindNewlineFast`.
+> **Note:** On x86-64, hot Pass 1/Pass 2 scanners (`ScanDirectPass1`, `FindNewlineFast`, `NonDigitMask64`), non-temporal streaming stores, triangulation checks, GPU bounds, and `F16C` half-float packing all use runtime CPUID/XGETBV dispatch to automatically select AVX-512BW / AVX2 / F16C even in portable builds without `-march=native`. Compiling with `-march=native` (or `/arch:AVX2`) additionally inlines `FindNewlineFast` and `NonDigitMask64` directly at call sites.
 
 > **GCC 8:** Link `-lstdc++fs` (`std::filesystem` moved into `libstdc++` in GCC 9).
 
