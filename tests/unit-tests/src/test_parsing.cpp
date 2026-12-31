@@ -2284,3 +2284,59 @@ TEST_CASE("rapidobj::WriteObjAndMtl")
         std::filesystem::remove_all(tmp_dir, ec);
     }
 }
+
+TEST_CASE("rapidobj::ParallelQuadTriangulate")
+{
+    const uint32_t Q = 40000; // > 2 * 16384 quad chunks -> exercises IsAllQuadsFast & parallel Phase 0
+    Result         synth{};
+    synth.attributes.positions = Array<float>(static_cast<size_t>(Q + 3u) * 3u);
+    for (uint32_t i = 0; i < Q + 3u; ++i) {
+        synth.attributes.positions[i * 3u + 0u] = static_cast<float>(i & 255u);
+        synth.attributes.positions[i * 3u + 1u] = static_cast<float>(i >> 8);
+        synth.attributes.positions[i * 3u + 2u] = (i & 1u) ? 0.25f : 0.0f;
+    }
+    Shape sh{};
+    sh.name                         = "quads";
+    sh.mesh.indices                 = Array<Index>(static_cast<size_t>(Q) * 4u);
+    sh.mesh.num_face_vertices       = Array<uint8_t>(Q);
+    sh.mesh.material_ids            = Array<int32_t>(Q);
+    sh.mesh.smoothing_group_ids     = Array<uint32_t>(Q);
+    for (uint32_t q = 0; q < Q; ++q) {
+        sh.mesh.indices[q * 4u + 0u]    = Index{ static_cast<int>(q + 0u), -1, -1 };
+        sh.mesh.indices[q * 4u + 1u]    = Index{ static_cast<int>(q + 1u), -1, -1 };
+        sh.mesh.indices[q * 4u + 2u]    = Index{ static_cast<int>(q + 2u), -1, -1 };
+        sh.mesh.indices[q * 4u + 3u]    = Index{ static_cast<int>(q + 3u), -1, -1 };
+        sh.mesh.num_face_vertices[q]    = 4u;
+        sh.mesh.material_ids[q]         = static_cast<int32_t>(q & 3u);
+        sh.mesh.smoothing_group_ids[q]  = (q & 7u) + 1u;
+    }
+    synth.shapes.push_back(std::move(sh));
+
+    // Parallel Phase 0 triangulation inside BuildGpuMesh (max_threads=1 vs 4 bit-exact)
+    GpuMeshOptions go1{};
+    go1.max_threads = 1;
+    GpuMeshOptions go4{};
+    go4.max_threads = 4;
+    auto g1         = rapidobj::BuildGpuMesh(synth, go1);
+    auto g4         = rapidobj::BuildGpuMesh(synth, go4);
+    REQUIRE(!g1.error);
+    REQUIRE(!g4.error);
+    CHECK(g1.index_count == static_cast<uint32_t>(Q * 6u));
+    CHECK(PodArraysEqual(g1.indices32, g4.indices32));
+    CHECK(PodArraysEqual(g1.positions, g4.positions));
+
+    // In-place Triangulate() on all-quad mesh
+    REQUIRE(rapidobj::Triangulate(synth));
+    CHECK(synth.shapes[0].mesh.num_face_vertices.size() == Q * 2u);
+    CHECK(synth.shapes[0].mesh.indices.size() == Q * 6u);
+    CHECK(synth.shapes[0].mesh.material_ids.size() == Q * 2u);
+    CHECK(synth.shapes[0].mesh.smoothing_group_ids.size() == Q * 2u);
+    CHECK(rapidobj::detail::IsAllTrianglesFast(
+        synth.shapes[0].mesh.num_face_vertices.data(), synth.shapes[0].mesh.num_face_vertices.size()));
+    for (uint32_t q = 0; q < 256u; ++q) {
+        CHECK(synth.shapes[0].mesh.material_ids[q * 2u + 0u] == static_cast<int32_t>(q & 3u));
+        CHECK(synth.shapes[0].mesh.material_ids[q * 2u + 1u] == static_cast<int32_t>(q & 3u));
+        CHECK(synth.shapes[0].mesh.smoothing_group_ids[q * 2u + 0u] == (q & 7u) + 1u);
+        CHECK(synth.shapes[0].mesh.smoothing_group_ids[q * 2u + 1u] == (q & 7u) + 1u);
+    }
+}

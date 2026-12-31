@@ -5108,12 +5108,56 @@ struct StreamStage final {
     }
 };
 
+#if defined(RAPIDOBJ_X86_64) && !defined(RAPIDOBJ_HAS_AVX512BW)
+RAPIDOBJ_TARGET_AVX512BW inline const char* FindNewlineFastAVX512(const char* p, const char* end) noexcept
+{
+    const __m512i vnl = _mm512_set1_epi8('\n');
+    while (p + 64 <= end) {
+        const __m512i  v    = _mm512_loadu_si512(reinterpret_cast<const void*>(p));
+        const uint64_t mask = static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(v, vnl));
+        if (mask != 0) {
+            return p + CountTrailingZeros64(mask);
+        }
+        p += 64;
+    }
+    while (p < end) {
+        if (*p == '\n') {
+            return p;
+        }
+        ++p;
+    }
+    return nullptr;
+}
+#endif
+
+#if defined(RAPIDOBJ_X86_64) && !defined(RAPIDOBJ_HAS_AVX2) && !defined(RAPIDOBJ_HAS_AVX512BW)
+RAPIDOBJ_TARGET_AVX2 inline const char* FindNewlineFastAVX2(const char* p, const char* end) noexcept
+{
+    const __m256i vnl = _mm256_set1_epi8('\n');
+    while (p + 32 <= end) {
+        const __m256i  v    = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+        const uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vnl)));
+        if (mask != 0) {
+            return p + CountTrailingZeros32(mask);
+        }
+        p += 32;
+    }
+    while (p < end) {
+        if (*p == '\n') {
+            return p;
+        }
+        ++p;
+    }
+    return nullptr;
+}
+#endif
+
 inline const char* FindNewlineFast(const char* p, const char* end) noexcept
 {
 #if defined(RAPIDOBJ_HAS_AVX512BW)
     const __m512i vnl = _mm512_set1_epi8('\n');
     while (p + 64 <= end) {
-        const __m512i v    = _mm512_loadu_si512(reinterpret_cast<const void*>(p));
+        const __m512i  v    = _mm512_loadu_si512(reinterpret_cast<const void*>(p));
         const uint64_t mask = static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(v, vnl));
         if (mask != 0) {
             return p + CountTrailingZeros64(mask);
@@ -5129,6 +5173,25 @@ inline const char* FindNewlineFast(const char* p, const char* end) noexcept
             return p + CountTrailingZeros32(mask);
         }
         p += 32;
+    }
+#elif defined(RAPIDOBJ_X86_64)
+    if (end - p >= 64) {
+        const int lvl = GetCpuSimdLevel();
+        if (lvl >= 2) {
+            return FindNewlineFastAVX512(p, end);
+        }
+        if (lvl >= 1) {
+            return FindNewlineFastAVX2(p, end);
+        }
+    }
+    const __m128i vnl = _mm_set1_epi8('\n');
+    while (p + 16 <= end) {
+        __m128i  v    = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+        uint32_t mask = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, vnl)));
+        if (mask != 0) {
+            return p + CountTrailingZeros32(mask);
+        }
+        p += 16;
     }
 #elif defined(RAPIDOBJ_HAS_SSE2)
     const __m128i vnl = _mm_set1_epi8('\n');
@@ -5196,6 +5259,28 @@ RAPIDOBJ_NOINLINE inline const char* ParseFloatFallbackCold(const char* orig, co
     return ptr;
 }
 
+#if defined(RAPIDOBJ_X86_64) && !defined(RAPIDOBJ_HAS_AVX2) && !defined(RAPIDOBJ_HAS_AVX512BW)
+RAPIDOBJ_TARGET_AVX512BW inline uint64_t NonDigitMask64AVX512(const char* p) noexcept
+{
+    const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(p));
+    return static_cast<uint64_t>(
+        _mm512_cmpgt_epu8_mask(_mm512_sub_epi8(v, _mm512_set1_epi8('0')), _mm512_set1_epi8(9)));
+}
+
+RAPIDOBJ_TARGET_AVX2 inline uint64_t NonDigitMask64AVX2(const char* p) noexcept
+{
+    const __m256i  v_off = _mm256_set1_epi8(static_cast<char>(0xB0));
+    const __m256i  v_lim = _mm256_set1_epi8(static_cast<char>(0x89));
+    const __m256i  v0    = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+    const __m256i  v1    = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32));
+    const uint32_t m0 =
+        static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_sub_epi8(v0, v_off), v_lim)));
+    const uint32_t m1 =
+        static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_sub_epi8(v1, v_off), v_lim)));
+    return static_cast<uint64_t>(m0) | (static_cast<uint64_t>(m1) << 32);
+}
+#endif
+
 inline uint64_t NonDigitMask64(const char* p) noexcept
 {
 #if defined(RAPIDOBJ_HAS_AVX512BW)
@@ -5212,6 +5297,25 @@ inline uint64_t NonDigitMask64(const char* p) noexcept
     const uint32_t m1 =
         static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_sub_epi8(v1, v_off), v_lim)));
     return static_cast<uint64_t>(m0) | (static_cast<uint64_t>(m1) << 32);
+#elif defined(RAPIDOBJ_X86_64)
+    const int lvl = GetCpuSimdLevel();
+    if (lvl >= 2) {
+        return NonDigitMask64AVX512(p);
+    }
+    if (lvl >= 1) {
+        return NonDigitMask64AVX2(p);
+    }
+    const __m128i  v_off = _mm_set1_epi8(static_cast<char>(0xB0));
+    const __m128i  v_lim = _mm_set1_epi8(static_cast<char>(0x89));
+    const __m128i  v0    = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    const __m128i  v1    = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
+    const __m128i  v2    = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32));
+    const __m128i  v3    = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 48));
+    const uint64_t m0    = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_sub_epi8(v0, v_off), v_lim)));
+    const uint64_t m1    = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_sub_epi8(v1, v_off), v_lim)));
+    const uint64_t m2    = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_sub_epi8(v2, v_off), v_lim)));
+    const uint64_t m3    = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_sub_epi8(v3, v_off), v_lim)));
+    return m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
 #elif defined(RAPIDOBJ_HAS_SSE2)
     const __m128i v_off = _mm_set1_epi8(static_cast<char>(0xB0));
     const __m128i v_lim = _mm_set1_epi8(static_cast<char>(0x89));
@@ -5764,6 +5868,46 @@ ScanTokensUntilNewlineFast(const char* p, const char* end, size_t& out_tokens, b
             return p + nl_pos;
         }
         uint32_t starts = 0xFFFFu & (~ws_mask) & ((ws_mask << 1) | prev_was_ws);
+        tokens += static_cast<size_t>(PopCount32(starts));
+        any_neg |= mn_mask;
+        prev_was_ws = (ws_mask >> 15) & 1u;
+        p += 16;
+    }
+#elif defined(RAPIDOBJ_HAS_NEON)
+    const uint8x16_t         v_nl        = vdupq_n_u8(static_cast<uint8_t>('\n'));
+    const uint8x16_t         v_sp        = vdupq_n_u8(static_cast<uint8_t>(' '));
+    const uint8x16_t         v_tb        = vdupq_n_u8(static_cast<uint8_t>('\t'));
+    const uint8x16_t         v_cr        = vdupq_n_u8(static_cast<uint8_t>('\r'));
+    const uint8x16_t         v_mn        = vdupq_n_u8(static_cast<uint8_t>('-'));
+    static constexpr uint8_t kBitMsk[16] = { 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+                                             0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80 };
+    const uint8x16_t         v_bmsk      = vld1q_u8(kBitMsk);
+    while (p + 16 <= end) {
+        const uint8x16_t v    = vld1q_u8(reinterpret_cast<const uint8_t*>(p));
+        const uint8x16_t c_nl = vandq_u8(vceqq_u8(v, v_nl), v_bmsk);
+        const uint8x16_t c_ws = vandq_u8(
+            vorrq_u8(vorrq_u8(vceqq_u8(v, v_sp), vceqq_u8(v, v_tb)), vceqq_u8(v, v_cr)), v_bmsk);
+        const uint8x16_t c_mn = out_has_neg ? vandq_u8(vceqq_u8(v, v_mn), v_bmsk) : vdupq_n_u8(0);
+        uint8x16_t       p0   = vpaddq_u8(c_nl, c_ws);
+        uint8x16_t       p1   = vpaddq_u8(c_mn, c_mn);
+        p0                    = vpaddq_u8(p0, p1);
+        p0                    = vpaddq_u8(p0, p0);
+        const uint32_t nl_mask = static_cast<uint32_t>(vgetq_lane_u16(vreinterpretq_u16_u8(p0), 0));
+        const uint32_t ws_mask = static_cast<uint32_t>(vgetq_lane_u16(vreinterpretq_u16_u8(p0), 1));
+        const uint32_t mn_mask = static_cast<uint32_t>(vgetq_lane_u16(vreinterpretq_u16_u8(p0), 2));
+        if (nl_mask != 0) {
+            const unsigned nl_pos = CountTrailingZeros32(nl_mask);
+            const uint32_t valid  = (nl_pos == 0) ? 0u : ((1u << nl_pos) - 1u);
+            const uint32_t starts = valid & (~ws_mask) & ((ws_mask << 1) | prev_was_ws);
+            tokens += static_cast<size_t>(PopCount32(starts));
+            any_neg |= (mn_mask & valid);
+            if (out_has_neg && any_neg != 0) {
+                *out_has_neg = true;
+            }
+            out_tokens = tokens;
+            return p + nl_pos;
+        }
+        const uint32_t starts = 0xFFFFu & (~ws_mask) & ((ws_mask << 1) | prev_was_ws);
         tokens += static_cast<size_t>(PopCount32(starts));
         any_neg |= mn_mask;
         prev_was_ws = (ws_mask >> 15) & 1u;
@@ -12378,36 +12522,36 @@ inline auto CalculatePolygonArea(float* x, float* y, size_t size) noexcept
 }
 
 #if defined(RAPIDOBJ_X86_64)
-RAPIDOBJ_TARGET_AVX512BW inline bool IsAllTrianglesFastAVX512(const uint8_t* data, size_t size) noexcept
+RAPIDOBJ_TARGET_AVX512BW inline bool IsAllEqualU8FastAVX512(const uint8_t* data, size_t size, uint8_t val) noexcept
 {
     size_t        i  = 0;
-    const __m512i v3 = _mm512_set1_epi8(3);
+    const __m512i vv = _mm512_set1_epi8(static_cast<char>(val));
     for (; i + 64 <= size; i += 64) {
         const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(data + i));
-        if (static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(v, v3)) != ~uint64_t(0)) {
+        if (static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(v, vv)) != ~uint64_t(0)) {
             return false;
         }
     }
     for (; i < size; ++i) {
-        if (data[i] != 3) {
+        if (data[i] != val) {
             return false;
         }
     }
     return true;
 }
 
-RAPIDOBJ_TARGET_AVX2 inline bool IsAllTrianglesFastAVX2(const uint8_t* data, size_t size) noexcept
+RAPIDOBJ_TARGET_AVX2 inline bool IsAllEqualU8FastAVX2(const uint8_t* data, size_t size, uint8_t val) noexcept
 {
     size_t        i  = 0;
-    const __m256i v3 = _mm256_set1_epi8(3);
+    const __m256i vv = _mm256_set1_epi8(static_cast<char>(val));
     for (; i + 32 <= size; i += 32) {
         const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
-        if (static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v3))) != 0xFFFFFFFFu) {
+        if (static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vv))) != 0xFFFFFFFFu) {
             return false;
         }
     }
     for (; i < size; ++i) {
-        if (data[i] != 3) {
+        if (data[i] != val) {
             return false;
         }
     }
@@ -12415,53 +12559,63 @@ RAPIDOBJ_TARGET_AVX2 inline bool IsAllTrianglesFastAVX2(const uint8_t* data, siz
 }
 #endif
 
-inline bool IsAllTrianglesFast(const uint8_t* data, size_t size) noexcept
+inline bool IsAllEqualU8Fast(const uint8_t* data, size_t size, uint8_t val) noexcept
 {
 #if defined(RAPIDOBJ_X86_64)
     if (size >= 32) {
         const int lvl = GetCpuSimdLevel();
         if (lvl >= 2) {
-            return IsAllTrianglesFastAVX512(data, size);
+            return IsAllEqualU8FastAVX512(data, size, val);
         }
         if (lvl >= 1) {
-            return IsAllTrianglesFastAVX2(data, size);
+            return IsAllEqualU8FastAVX2(data, size, val);
         }
     }
 #endif
     size_t i = 0;
 #if defined(RAPIDOBJ_HAS_SSE2)
-    const __m128i v3 = _mm_set1_epi8(3);
+    const __m128i vv = _mm_set1_epi8(static_cast<char>(val));
     for (; i + 16 <= size; i += 16) {
         __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
-        if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, v3)) != 0xFFFF) {
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, vv)) != 0xFFFF) {
             return false;
         }
     }
 #elif defined(RAPIDOBJ_HAS_NEON)
-    const uint8x16_t v3 = vdupq_n_u8(3);
+    const uint8x16_t vv = vdupq_n_u8(val);
     for (; i + 64 <= size; i += 64) {
-        const uint8x16_t c0 = vceqq_u8(vld1q_u8(data + i), v3);
-        const uint8x16_t c1 = vceqq_u8(vld1q_u8(data + i + 16), v3);
-        const uint8x16_t c2 = vceqq_u8(vld1q_u8(data + i + 32), v3);
-        const uint8x16_t c3 = vceqq_u8(vld1q_u8(data + i + 48), v3);
+        const uint8x16_t c0 = vceqq_u8(vld1q_u8(data + i), vv);
+        const uint8x16_t c1 = vceqq_u8(vld1q_u8(data + i + 16), vv);
+        const uint8x16_t c2 = vceqq_u8(vld1q_u8(data + i + 32), vv);
+        const uint8x16_t c3 = vceqq_u8(vld1q_u8(data + i + 48), vv);
         const uint8x16_t ca = vandq_u8(vandq_u8(c0, c1), vandq_u8(c2, c3));
         if (vminvq_u8(ca) != 0xFF) {
             return false;
         }
     }
     for (; i + 16 <= size; i += 16) {
-        uint8x16_t cmp = vceqq_u8(vld1q_u8(data + i), v3);
+        uint8x16_t cmp = vceqq_u8(vld1q_u8(data + i), vv);
         if (vminvq_u8(cmp) != 0xFF) {
             return false;
         }
     }
 #endif
     for (; i < size; ++i) {
-        if (data[i] != 3) {
+        if (data[i] != val) {
             return false;
         }
     }
     return true;
+}
+
+inline bool IsAllTrianglesFast(const uint8_t* data, size_t size) noexcept
+{
+    return IsAllEqualU8Fast(data, size, 3u);
+}
+
+inline bool IsAllQuadsFast(const uint8_t* data, size_t size) noexcept
+{
+    return IsAllEqualU8Fast(data, size, 4u);
 }
 
 enum class ProjectionPlane { X, Y, Z };
@@ -12489,6 +12643,65 @@ inline bool TriangulateSingleTask(const Array<float>& positions, const Triangula
     uint32_t*       dst_smooth    = has_smoothing ? dst->smoothing_group_ids.data() : nullptr;
 
     const size_t fdst_start = fdst;
+
+    // Specialized pure-quad fast path (no per-face vertex-count branch or earcut setup)
+    if (size > 0 && IsAllQuadsFast(src_nfv + fsrc, size)) {
+        for (size_t i = 0; i != size; ++i) {
+            if (i + 8 < size) {
+                const auto pf_idx = 3 * static_cast<size_t>(src_indices[isrc + 32].position_index);
+                RAPIDOBJ_PREFETCH(pos_data + pf_idx);
+            }
+            const Index& index0 = src_indices[isrc + 0];
+            const Index& index1 = src_indices[isrc + 1];
+            const Index& index2 = src_indices[isrc + 2];
+            const Index& index3 = src_indices[isrc + 3];
+            isrc += 4;
+
+            bool d02_is_less{};
+            {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+                const float* p0    = pos_data + 3 * static_cast<size_t>(index0.position_index);
+                const float* p1    = pos_data + 3 * static_cast<size_t>(index1.position_index);
+                const float* p2    = pos_data + 3 * static_cast<size_t>(index2.position_index);
+                const float* p3    = pos_data + 3 * static_cast<size_t>(index3.position_index);
+                const float  e02_x = p0[0] - p2[0];
+                const float  e02_y = p0[1] - p2[1];
+                const float  e02_z = p0[2] - p2[2];
+                const float  e13_x = p1[0] - p3[0];
+                const float  e13_y = p1[1] - p3[1];
+                const float  e13_z = p1[2] - p3[2];
+                const float  d02   = e02_x * e02_x + e02_y * e02_y + e02_z * e02_z;
+                const float  d13   = e13_x * e13_x + e13_y * e13_y + e13_z * e13_z;
+                d02_is_less        = d02 < d13;
+            }
+
+            dst_indices[idst + 0] = index0;
+            dst_indices[idst + 1] = index1;
+            dst_indices[idst + 2] = d02_is_less ? index2 : index3;
+            dst_indices[idst + 3] = d02_is_less ? index0 : index1;
+            dst_indices[idst + 4] = index2;
+            dst_indices[idst + 5] = index3;
+            idst += 6;
+        }
+        if (has_materials) {
+            for (size_t i = 0; i != size; ++i) {
+                const int32_t m        = src_mats[fsrc + i];
+                dst_mats[fdst_start + i * 2 + 0] = m;
+                dst_mats[fdst_start + i * 2 + 1] = m;
+            }
+        }
+        if (has_smoothing) {
+            for (size_t i = 0; i != size; ++i) {
+                const uint32_t s                   = src_smooth[fsrc + i];
+                dst_smooth[fdst_start + i * 2 + 0] = s;
+                dst_smooth[fdst_start + i * 2 + 1] = s;
+            }
+        }
+        std::memset(dst->num_face_vertices.data() + fdst_start, 3, size * 2);
+        return true;
+    }
 
     for (size_t i = 0; i != size; ++i) {
         const auto     num_vertices = src_nfv[fsrc + i];
@@ -12717,57 +12930,66 @@ inline bool Triangulate(Result& result, const BufferAllocator* allocator, size_t
 
         mesh_tasks.clear();
 
-        auto cost = size_t{ 0 };
-
-        auto isrc_begin = size_t{ 0 };
-        auto isrc_end   = size_t{ 0 };
-        auto idst_begin = size_t{ 0 };
-        auto idst_end   = size_t{ 0 };
-
-        auto fsrc_begin = size_t{ 0 };
-        auto fsrc_end   = size_t{ 0 };
-        auto fdst_begin = size_t{ 0 };
-        auto fdst_end   = size_t{ 0 };
-
         auto triangle_sum = size_t{ 0 };
 
-        for (auto num_vertices : mesh.num_face_vertices) {
-            auto num_triangles = static_cast<size_t>(num_vertices - 2);
-
-            triangle_sum += num_triangles;
-
-            if (num_vertices == 3) {
-                cost += kTriangulateTriangleCost;
-            } else if (num_vertices == 4) {
-                cost += kTriangulateQuadCost;
-            } else {
-                auto n = static_cast<size_t>(num_vertices);
-                cost += kTriangulatePerIndexCost * n * n;
+        if (IsAllQuadsFast(mesh.num_face_vertices.data(), mesh.num_face_vertices.size())) {
+            const size_t num_quads = mesh.num_face_vertices.size();
+            triangle_sum           = num_quads * 2u;
+            constexpr size_t kQuadChunk = 16384u;
+            for (size_t q = 0; q < num_quads; q += kQuadChunk) {
+                const size_t take = std::min<size_t>(kQuadChunk, num_quads - q);
+                mesh_tasks.emplace_back(
+                    &mesh, nullptr, take * kTriangulateQuadCost, q * 4u, q * 6u, q, q * 2u, take);
             }
-            if (cost >= kTriangulateSubdivideCost) {
-                auto size = fsrc_end - fsrc_begin;
+        } else {
+            auto cost       = size_t{ 0 };
+            auto isrc_begin = size_t{ 0 };
+            auto isrc_end   = size_t{ 0 };
+            auto idst_begin = size_t{ 0 };
+            auto idst_end   = size_t{ 0 };
+            auto fsrc_begin = size_t{ 0 };
+            auto fsrc_end   = size_t{ 0 };
+            auto fdst_begin = size_t{ 0 };
+            auto fdst_end   = size_t{ 0 };
+
+            for (auto num_vertices : mesh.num_face_vertices) {
+                auto num_triangles = static_cast<size_t>(num_vertices - 2);
+
+                triangle_sum += num_triangles;
+
+                if (num_vertices == 3) {
+                    cost += kTriangulateTriangleCost;
+                } else if (num_vertices == 4) {
+                    cost += kTriangulateQuadCost;
+                } else {
+                    auto n = static_cast<size_t>(num_vertices);
+                    cost += kTriangulatePerIndexCost * n * n;
+                }
+                if (cost >= kTriangulateSubdivideCost) {
+                    auto size = fsrc_end - fsrc_begin;
+                    mesh_tasks.emplace_back(&mesh, nullptr, cost, isrc_begin, idst_begin, fsrc_begin, fdst_begin, size);
+
+                    isrc_begin = isrc_end;
+                    idst_begin = idst_end;
+                    fsrc_begin = fsrc_end;
+                    fdst_begin = fdst_end;
+
+                    cost = 0;
+                }
+
+                isrc_end += num_vertices;
+                idst_end += 3 * num_triangles;
+                fsrc_end += 1;
+                fdst_end += num_triangles;
+            }
+
+            if (triangle_sum == mesh.num_face_vertices.size()) {
+                continue;
+            }
+
+            if (auto size = fsrc_end - fsrc_begin; size > 0) {
                 mesh_tasks.emplace_back(&mesh, nullptr, cost, isrc_begin, idst_begin, fsrc_begin, fdst_begin, size);
-
-                isrc_begin = isrc_end;
-                idst_begin = idst_end;
-                fsrc_begin = fsrc_end;
-                fdst_begin = fdst_end;
-
-                cost = 0;
             }
-
-            isrc_end += num_vertices;
-            idst_end += 3 * num_triangles;
-            fsrc_end += 1;
-            fdst_end += num_triangles;
-        }
-
-        if (triangle_sum == mesh.num_face_vertices.size()) {
-            continue;
-        }
-
-        if (auto size = fsrc_end - fsrc_begin; size > 0) {
-            mesh_tasks.emplace_back(&mesh, nullptr, cost, isrc_begin, idst_begin, fsrc_begin, fdst_begin, size);
         }
 
         meshes[i].indices =
@@ -14858,9 +15080,10 @@ inline GpuMesh BuildGpuMesh(const Result& result, const GpuMeshOptions& options)
     const size_t   hw_all        = GetHardwareConcurrency();
     const size_t   max_workers   = options.max_threads ? std::min<size_t>(hw_all, options.max_threads) : hw_all;
 
-    // Phase 0: Build zero-copy triangle views (triangulate only non-triangle shapes into temporary storage)
+    // Phase 0: Build zero-copy triangle views (parallel-triangulate non-triangle shapes into temporary storage)
     std::vector<Mesh>            temp_tri_meshes(result.shapes.size());
     std::vector<GpuShapeTriView> views;
+    std::vector<TriangulateTask> phase0_tasks;
     views.reserve(result.shapes.size());
 
     uint64_t total_tris_u64 = 0;
@@ -14876,26 +15099,78 @@ inline GpuMesh BuildGpuMesh(const Result& result, const GpuMeshOptions& options)
             v.material_ids  = mesh.material_ids.empty() ? nullptr : mesh.material_ids.data();
             v.tri_count     = static_cast<uint32_t>(mesh.num_face_vertices.size());
             v.has_materials = !mesh.material_ids.empty();
+        } else if (IsAllQuadsFast(mesh.num_face_vertices.data(), mesh.num_face_vertices.size())) {
+            const size_t   num_quads = mesh.num_face_vertices.size();
+            const uint64_t tri_sum   = static_cast<uint64_t>(num_quads) * 2ULL;
+            if (tri_sum * 3ULL > 0xFFFFFFFFULL) {
+                gpu.error = Error{ std::make_error_code(std::errc::value_too_large) };
+                return gpu;
+            }
+            const size_t tri_sz   = static_cast<size_t>(tri_sum);
+            Mesh&        dst      = temp_tri_meshes[si];
+            dst.indices           = AllocateFastArray<Index>(tri_sz * 3);
+            dst.num_face_vertices = AllocateFastArray<uint8_t>(tri_sz);
+            if (!mesh.material_ids.empty()) {
+                dst.material_ids = AllocateFastArray<int32_t>(tri_sz);
+            }
+            constexpr size_t kQuadChunk = 16384u;
+            for (size_t q = 0; q < num_quads; q += kQuadChunk) {
+                const size_t take = std::min<size_t>(kQuadChunk, num_quads - q);
+                phase0_tasks.emplace_back(&mesh, &dst, take * kTriangulateQuadCost, q * 4u, q * 6u, q, q * 2u, take);
+            }
+            v.indices       = dst.indices.data();
+            v.material_ids  = dst.material_ids.empty() ? nullptr : dst.material_ids.data();
+            v.tri_count     = static_cast<uint32_t>(tri_sz);
+            v.has_materials = !dst.material_ids.empty();
         } else {
-            uint64_t tri_sum = 0;
+            uint64_t tri_sum    = 0;
+            size_t   isrc_begin = 0;
+            size_t   isrc_end   = 0;
+            size_t   idst_begin = 0;
+            size_t   idst_end   = 0;
+            size_t   fsrc_begin = 0;
+            size_t   fsrc_end   = 0;
+            size_t   fdst_begin = 0;
+            size_t   fdst_end   = 0;
+            size_t   cost       = 0;
+            const size_t task_start = phase0_tasks.size();
             for (size_t f = 0; f < mesh.num_face_vertices.size(); ++f) {
-                tri_sum += static_cast<uint64_t>(mesh.num_face_vertices[f] - 2u);
+                const uint8_t nv = mesh.num_face_vertices[f];
+                const size_t  nt = static_cast<size_t>(nv - 2u);
+                tri_sum += static_cast<uint64_t>(nt);
+                cost += (nv == 3u) ? kTriangulateTriangleCost
+                                   : ((nv == 4u) ? kTriangulateQuadCost : (kTriangulatePerIndexCost * nv * nv));
+                if (cost >= kTriangulateSubdivideCost) {
+                    phase0_tasks.emplace_back(
+                        &mesh, nullptr, cost, isrc_begin, idst_begin, fsrc_begin, fdst_begin, fsrc_end - fsrc_begin);
+                    isrc_begin = isrc_end;
+                    idst_begin = idst_end;
+                    fsrc_begin = fsrc_end;
+                    fdst_begin = fdst_end;
+                    cost       = 0;
+                }
+                isrc_end += nv;
+                idst_end += 3u * nt;
+                fsrc_end += 1u;
+                fdst_end += nt;
+            }
+            if (fsrc_end > fsrc_begin) {
+                phase0_tasks.emplace_back(
+                    &mesh, nullptr, cost, isrc_begin, idst_begin, fsrc_begin, fdst_begin, fsrc_end - fsrc_begin);
             }
             if (tri_sum * 3ULL > 0xFFFFFFFFULL) {
                 gpu.error = Error{ std::make_error_code(std::errc::value_too_large) };
                 return gpu;
             }
-            const size_t tri_sz = static_cast<size_t>(tri_sum);
-            Mesh&        dst    = temp_tri_meshes[si];
-            dst.indices         = AllocateFastArray<Index>(tri_sz * 3);
+            const size_t tri_sz   = static_cast<size_t>(tri_sum);
+            Mesh&        dst      = temp_tri_meshes[si];
+            dst.indices           = AllocateFastArray<Index>(tri_sz * 3);
             dst.num_face_vertices = AllocateFastArray<uint8_t>(tri_sz);
             if (!mesh.material_ids.empty()) {
                 dst.material_ids = AllocateFastArray<int32_t>(tri_sz);
             }
-            TriangulateTask task(&mesh, &dst, 0, 0, 0, 0, 0, mesh.num_face_vertices.size());
-            if (!TriangulateSingleTask(result.attributes.positions, task)) {
-                gpu.error = Error{ make_error_code(rapidobj_errc::TriangulationError), {}, {} };
-                return gpu;
+            for (size_t ti = task_start; ti < phase0_tasks.size(); ++ti) {
+                phase0_tasks[ti].dst = &dst;
             }
             v.indices       = dst.indices.data();
             v.material_ids  = dst.material_ids.empty() ? nullptr : dst.material_ids.data();
@@ -14904,6 +15179,16 @@ inline GpuMesh BuildGpuMesh(const Result& result, const GpuMeshOptions& options)
         }
         total_tris_u64 += v.tri_count;
         views.push_back(std::move(v));
+    }
+
+    if (!phase0_tasks.empty()) {
+        const size_t p0_conc = std::min<size_t>(max_workers, phase0_tasks.size());
+        const bool   ok      = (p0_conc > 1u) ? TriangulateTasksParallel(p0_conc, result.attributes.positions, phase0_tasks)
+                                              : TriangulateTasksSequential(result.attributes.positions, phase0_tasks);
+        if (!ok) {
+            gpu.error = Error{ make_error_code(rapidobj_errc::TriangulationError), {}, {} };
+            return gpu;
+        }
     }
 
     if (total_tris_u64 == 0) {
