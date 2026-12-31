@@ -2223,4 +2223,64 @@ TEST_CASE("rapidobj::WriteObjAndMtl")
             CHECK(PodArraysEqual(re.attributes.positions, orig.attributes.positions));
         }
     }
+
+    SUBCASE("multi-chunk WriteFile AsyncWritePipeline matches single-thread output byte-for-byte")
+    {
+        const uint32_t N = 140000; // > 2 * kWriteChunkItems (65536) -> activates AsyncWritePipeline
+        Result         synth{};
+        synth.attributes.positions = Array<float>(static_cast<size_t>(N) * 3);
+        synth.attributes.texcoords = Array<float>(static_cast<size_t>(N) * 2);
+        for (uint32_t i = 0; i < N; ++i) {
+            synth.attributes.positions[i * 3u + 0u] = static_cast<float>(i) * 0.001f;
+            synth.attributes.positions[i * 3u + 1u] = static_cast<float>(i & 255u) * 0.25f;
+            synth.attributes.positions[i * 3u + 2u] = -1.5f;
+            synth.attributes.texcoords[i * 2u + 0u] = static_cast<float>(i & 127u) / 128.0f;
+            synth.attributes.texcoords[i * 2u + 1u] = 0.5f;
+        }
+        Shape sh{};
+        sh.name                   = "big_pipe";
+        sh.mesh.indices           = Array<Index>(static_cast<size_t>(N) * 3);
+        sh.mesh.num_face_vertices = Array<uint8_t>(N);
+        for (uint32_t t = 0; t < N; ++t) {
+            const int v0                 = static_cast<int>(t);
+            const int v1                 = static_cast<int>((t + 1u) % N);
+            const int v2                 = static_cast<int>((t + 3u) % N);
+            sh.mesh.indices[t * 3u + 0u] = Index{ v0, v0, -1 };
+            sh.mesh.indices[t * 3u + 1u] = Index{ v1, v1, -1 };
+            sh.mesh.indices[t * 3u + 2u] = Index{ v2, v2, -1 };
+            sh.mesh.num_face_vertices[t] = 3u;
+        }
+        synth.shapes.push_back(std::move(sh));
+
+        const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "rapidobj_w6b_test";
+        std::filesystem::create_directories(tmp_dir);
+        const std::filesystem::path p1 = tmp_dir / "t1.obj";
+        const std::filesystem::path p4 = tmp_dir / "t4.obj";
+
+        WriteOptions o1{};
+        o1.float_format    = FloatFormat::Fixed;
+        o1.float_precision = 6;
+        o1.max_threads     = 1;
+
+        WriteOptions o4 = o1;
+        o4.max_threads  = 4;
+
+        REQUIRE(!rapidobj::WriteFile(p1, synth, o1));
+        REQUIRE(!rapidobj::WriteFile(p4, synth, o4));
+        REQUIRE(std::filesystem::file_size(p1) == std::filesystem::file_size(p4));
+
+        std::ifstream f1(p1, std::ios::binary);
+        std::ifstream f4(p4, std::ios::binary);
+        std::string   s1((std::istreambuf_iterator<char>(f1)), std::istreambuf_iterator<char>());
+        std::string   s4((std::istreambuf_iterator<char>(f4)), std::istreambuf_iterator<char>());
+        CHECK(s1 == s4);
+
+        auto re = rapidobj::ParseFile(p4, MaterialLibrary::Ignore());
+        REQUIRE(!re.error);
+        CHECK(re.shapes.size() == 1);
+        CHECK(re.shapes[0].mesh.num_face_vertices.size() == N);
+
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+    }
 }

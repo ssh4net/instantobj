@@ -15873,7 +15873,7 @@ inline char* EnsureWriteCap(std::vector<char>& buf, char* ptr, size_t need)
     return ptr;
 }
 
-inline char* WriteUInt64Fast(char* p, uint64_t v) noexcept
+inline char* Write2DigitsFast(char* p, uint32_t v) noexcept
 {
     static constexpr char kDigitPairs[201] =
         "0001020304050607080910111213141516171819"
@@ -15881,14 +15881,75 @@ inline char* WriteUInt64Fast(char* p, uint64_t v) noexcept
         "4041424344454647484950515253545556575859"
         "6061626364656667686970717273747576777879"
         "8081828384858687888990919293949596979899";
+    std::memcpy(p, kDigitPairs + v * 2u, 2);
+    return p + 2;
+}
 
-    if (v < 10u) {
-        *p++ = static_cast<char>('0' + v);
-        return p;
+inline char* Write4DigitsFast(char* p, uint32_t v) noexcept
+{
+    const uint32_t hi = v / 100u;
+    const uint32_t lo = v - hi * 100u;
+    p                 = Write2DigitsFast(p, hi);
+    return Write2DigitsFast(p, lo);
+}
+
+inline char* WriteUInt32Fast(char* p, uint32_t v) noexcept
+{
+    if (v < 10000u) {
+        if (v < 100u) {
+            if (v < 10u) {
+                *p++ = static_cast<char>('0' + v);
+                return p;
+            }
+            return Write2DigitsFast(p, v);
+        }
+        const uint32_t hi = v / 100u;
+        const uint32_t lo = v - hi * 100u;
+        if (hi < 10u) {
+            *p++ = static_cast<char>('0' + hi);
+        } else {
+            p = Write2DigitsFast(p, hi);
+        }
+        return Write2DigitsFast(p, lo);
     }
-    if (v < 100u) {
-        std::memcpy(p, kDigitPairs + v * 2u, 2);
-        return p + 2;
+    if (RAPIDOBJ_LIKELY(v < 100000000u)) {
+        const uint32_t hi = v / 10000u;
+        const uint32_t lo = v - hi * 10000u;
+        if (hi < 100u) {
+            if (hi < 10u) {
+                *p++ = static_cast<char>('0' + hi);
+            } else {
+                p = Write2DigitsFast(p, hi);
+            }
+        } else {
+            const uint32_t hhi = hi / 100u;
+            const uint32_t hlo = hi - hhi * 100u;
+            if (hhi < 10u) {
+                *p++ = static_cast<char>('0' + hhi);
+            } else {
+                p = Write2DigitsFast(p, hhi);
+            }
+            p = Write2DigitsFast(p, hlo);
+        }
+        return Write4DigitsFast(p, lo);
+    }
+    const uint32_t hi  = v / 100000000u;
+    const uint32_t rem = v - hi * 100000000u;
+    const uint32_t mid = rem / 10000u;
+    const uint32_t lo  = rem - mid * 10000u;
+    if (hi < 10u) {
+        *p++ = static_cast<char>('0' + hi);
+    } else {
+        p = Write2DigitsFast(p, hi);
+    }
+    p = Write4DigitsFast(p, mid);
+    return Write4DigitsFast(p, lo);
+}
+
+inline char* WriteUInt64Fast(char* p, uint64_t v) noexcept
+{
+    if (RAPIDOBJ_LIKELY(v <= 0xFFFFFFFFULL)) {
+        return WriteUInt32Fast(p, static_cast<uint32_t>(v));
     }
     char  tmp[24];
     char* t = tmp + sizeof(tmp);
@@ -15897,50 +15958,13 @@ inline char* WriteUInt64Fast(char* p, uint64_t v) noexcept
         const uint32_t r = static_cast<uint32_t>(v - q * 100u);
         v                = q;
         t -= 2;
-        std::memcpy(t, kDigitPairs + r * 2u, 2);
+        Write2DigitsFast(t, r);
     }
     if (v < 10u) {
         *--t = static_cast<char>('0' + v);
     } else {
         t -= 2;
-        std::memcpy(t, kDigitPairs + v * 2u, 2);
-    }
-    const size_t len = static_cast<size_t>((tmp + sizeof(tmp)) - t);
-    std::memcpy(p, t, len);
-    return p + len;
-}
-
-inline char* WriteUInt32Fast(char* p, uint32_t v) noexcept
-{
-    static constexpr char kDigitPairs[201] =
-        "0001020304050607080910111213141516171819"
-        "2021222324252627282930313233343536373839"
-        "4041424344454647484950515253545556575859"
-        "6061626364656667686970717273747576777879"
-        "8081828384858687888990919293949596979899";
-
-    if (v < 10u) {
-        *p++ = static_cast<char>('0' + v);
-        return p;
-    }
-    if (v < 100u) {
-        std::memcpy(p, kDigitPairs + v * 2u, 2);
-        return p + 2;
-    }
-    char  tmp[16];
-    char* t = tmp + sizeof(tmp);
-    while (v >= 100u) {
-        const uint32_t q = v / 100u;
-        const uint32_t r = v - q * 100u;
-        v                = q;
-        t -= 2;
-        std::memcpy(t, kDigitPairs + r * 2u, 2);
-    }
-    if (v < 10u) {
-        *--t = static_cast<char>('0' + v);
-    } else {
-        t -= 2;
-        std::memcpy(t, kDigitPairs + v * 2u, 2);
+        Write2DigitsFast(t, static_cast<uint32_t>(v));
     }
     const size_t len = static_cast<size_t>((tmp + sizeof(tmp)) - t);
     std::memcpy(p, t, len);
@@ -15996,23 +16020,43 @@ inline char* WriteFloatFixedFast(char* p, float val, uint8_t precision, bool str
         }
         const uint64_t ipart = scaled / scale;
         uint64_t       fpart = scaled - ipart * scale;
-        p                    = WriteUInt64Fast(p, ipart);
+        p = WriteUInt64Fast(p, ipart);
         if (!strip_trailing || fpart != 0ULL) {
             *p++ = '.';
-            char fbuf[10];
-            for (int i = static_cast<int>(prec) - 1; i >= 0; --i) {
-                const uint64_t q = fpart / 10ULL;
-                fbuf[i]          = static_cast<char>('0' + (fpart - q * 10ULL));
-                fpart            = q;
+            if (RAPIDOBJ_LIKELY(prec == 6u)) {
+                const uint32_t fp  = static_cast<uint32_t>(fpart);
+                const uint32_t d01 = fp / 10000u;
+                const uint32_t rem = fp - d01 * 10000u;
+                Write2DigitsFast(p, d01);
+                Write4DigitsFast(p + 2, rem);
+                char* end_p = p + 6;
+                if (strip_trailing) {
+                    while (end_p > p && end_p[-1] == '0') {
+                        --end_p;
+                    }
+                }
+                return end_p;
             }
-            int flen = static_cast<int>(prec);
+            char* const fstart = p;
+            char*       fend   = p + prec;
+            uint32_t    fp     = static_cast<uint32_t>(fpart);
+            int         rem_d  = static_cast<int>(prec);
+            while (rem_d >= 2) {
+                const uint32_t q = fp / 100u;
+                const uint32_t r = fp - q * 100u;
+                fp               = q;
+                rem_d -= 2;
+                Write2DigitsFast(fstart + rem_d, r);
+            }
+            if (rem_d == 1) {
+                fstart[0] = static_cast<char>('0' + fp);
+            }
             if (strip_trailing) {
-                while (flen > 0 && fbuf[flen - 1] == '0') {
-                    --flen;
+                while (fend > fstart && fend[-1] == '0') {
+                    --fend;
                 }
             }
-            std::memcpy(p, fbuf, static_cast<size_t>(flen));
-            p += flen;
+            return fend;
         }
         return p;
     }
@@ -16204,37 +16248,43 @@ inline void WriteBatchWorker(void* raw_ctx, size_t worker_id)
         const float* pos = ctx->attr_data + begin * 3u;
         const float* col = (ctx->color_data != nullptr) ? (ctx->color_data + begin * 3u) : nullptr;
         if (col != nullptr) {
-            for (size_t i = begin; i < end; ++i) {
-                p    = EnsureWriteCap(buf, p, 448u);
-                p[0] = 'v';
-                p[1] = ' ';
-                p    = WriteFloatFast(p + 2, pos[0], prec, ffmt);
-                *p++ = ' ';
-                p    = WriteFloatFast(p, pos[1], prec, ffmt);
-                *p++ = ' ';
-                p    = WriteFloatFast(p, pos[2], prec, ffmt);
-                *p++ = ' ';
-                p    = WriteFloatFast(p, col[0], prec, ffmt);
-                *p++ = ' ';
-                p    = WriteFloatFast(p, col[1], prec, ffmt);
-                *p++ = ' ';
-                p    = WriteFloatFast(p, col[2], prec, ffmt);
-                p    = WriteEolFast(p, crlf);
-                pos += 3;
-                col += 3;
+            for (size_t i = begin; i < end; ) {
+                const size_t blk_end = std::min<size_t>(i + 64u, end);
+                p                    = EnsureWriteCap(buf, p, (blk_end - i) * 256u + 64u);
+                for (; i < blk_end; ++i) {
+                    p[0] = 'v';
+                    p[1] = ' ';
+                    p    = WriteFloatFast(p + 2, pos[0], prec, ffmt);
+                    *p++ = ' ';
+                    p    = WriteFloatFast(p, pos[1], prec, ffmt);
+                    *p++ = ' ';
+                    p    = WriteFloatFast(p, pos[2], prec, ffmt);
+                    *p++ = ' ';
+                    p    = WriteFloatFast(p, col[0], prec, ffmt);
+                    *p++ = ' ';
+                    p    = WriteFloatFast(p, col[1], prec, ffmt);
+                    *p++ = ' ';
+                    p    = WriteFloatFast(p, col[2], prec, ffmt);
+                    p    = WriteEolFast(p, crlf);
+                    pos += 3;
+                    col += 3;
+                }
             }
         } else {
-            for (size_t i = begin; i < end; ++i) {
-                p    = EnsureWriteCap(buf, p, 256u);
-                p[0] = 'v';
-                p[1] = ' ';
-                p    = WriteFloatFast(p + 2, pos[0], prec, ffmt);
-                *p++ = ' ';
-                p    = WriteFloatFast(p, pos[1], prec, ffmt);
-                *p++ = ' ';
-                p    = WriteFloatFast(p, pos[2], prec, ffmt);
-                p    = WriteEolFast(p, crlf);
-                pos += 3;
+            for (size_t i = begin; i < end; ) {
+                const size_t blk_end = std::min<size_t>(i + 64u, end);
+                p                    = EnsureWriteCap(buf, p, (blk_end - i) * 128u + 64u);
+                for (; i < blk_end; ++i) {
+                    p[0] = 'v';
+                    p[1] = ' ';
+                    p    = WriteFloatFast(p + 2, pos[0], prec, ffmt);
+                    *p++ = ' ';
+                    p    = WriteFloatFast(p, pos[1], prec, ffmt);
+                    *p++ = ' ';
+                    p    = WriteFloatFast(p, pos[2], prec, ffmt);
+                    p    = WriteEolFast(p, crlf);
+                    pos += 3;
+                }
             }
         }
         break;
@@ -16242,34 +16292,40 @@ inline void WriteBatchWorker(void* raw_ctx, size_t worker_id)
     case WriteBatchKind::Texcoords: {
         const float* tc     = ctx->attr_data + begin * 2u;
         const bool   flip_v = ctx->flip_v;
-        for (size_t i = begin; i < end; ++i) {
-            p         = EnsureWriteCap(buf, p, 160u);
-            p[0]      = 'v';
-            p[1]      = 't';
-            p[2]      = ' ';
-            p         = WriteFloatFast(p + 3, tc[0], prec, ffmt);
-            *p++      = ' ';
-            const float tv = flip_v ? (1.0f - tc[1]) : tc[1];
-            p         = WriteFloatFast(p, tv, prec, ffmt);
-            p         = WriteEolFast(p, crlf);
-            tc += 2;
+        for (size_t i = begin; i < end; ) {
+            const size_t blk_end = std::min<size_t>(i + 64u, end);
+            p                    = EnsureWriteCap(buf, p, (blk_end - i) * 96u + 64u);
+            for (; i < blk_end; ++i) {
+                p[0]           = 'v';
+                p[1]           = 't';
+                p[2]           = ' ';
+                p              = WriteFloatFast(p + 3, tc[0], prec, ffmt);
+                *p++           = ' ';
+                const float tv = flip_v ? (1.0f - tc[1]) : tc[1];
+                p              = WriteFloatFast(p, tv, prec, ffmt);
+                p              = WriteEolFast(p, crlf);
+                tc += 2;
+            }
         }
         break;
     }
     case WriteBatchKind::Normals: {
         const float* vn = ctx->attr_data + begin * 3u;
-        for (size_t i = begin; i < end; ++i) {
-            p    = EnsureWriteCap(buf, p, 256u);
-            p[0] = 'v';
-            p[1] = 'n';
-            p[2] = ' ';
-            p    = WriteFloatFast(p + 3, vn[0], prec, ffmt);
-            *p++ = ' ';
-            p    = WriteFloatFast(p, vn[1], prec, ffmt);
-            *p++ = ' ';
-            p    = WriteFloatFast(p, vn[2], prec, ffmt);
-            p    = WriteEolFast(p, crlf);
-            vn += 3;
+        for (size_t i = begin; i < end; ) {
+            const size_t blk_end = std::min<size_t>(i + 64u, end);
+            p                    = EnsureWriteCap(buf, p, (blk_end - i) * 128u + 64u);
+            for (; i < blk_end; ++i) {
+                p[0] = 'v';
+                p[1] = 'n';
+                p[2] = ' ';
+                p    = WriteFloatFast(p + 3, vn[0], prec, ffmt);
+                *p++ = ' ';
+                p    = WriteFloatFast(p, vn[1], prec, ffmt);
+                *p++ = ' ';
+                p    = WriteFloatFast(p, vn[2], prec, ffmt);
+                p    = WriteEolFast(p, crlf);
+                vn += 3;
+            }
         }
         break;
     }
@@ -16283,6 +16339,75 @@ inline void WriteBatchWorker(void* raw_ctx, size_t worker_id)
         const size_t    mat_cnt  = ctx->materials ? ctx->materials->size() : size_t(0);
         size_t          idx_pos  = ctx->is_all_tris ? (begin * 3u) : (*ctx->face_chunk_idx_off)[chunk_idx];
         const Index*    indices  = mesh.indices.data();
+
+        // Fast specialized all-triangles path when no material or smoothing-group switches exist
+        if (ctx->is_all_tris && mats == nullptr && sms == nullptr) {
+            if (w_vt && !w_vn) {
+                for (size_t f = begin; f < end; ) {
+                    const size_t blk_end = std::min<size_t>(f + 64u, end);
+                    p                    = EnsureWriteCap(buf, p, (blk_end - f) * 80u + 64u);
+                    for (; f < blk_end; ++f) {
+                        const Index& i0 = indices[idx_pos + 0u];
+                        const Index& i1 = indices[idx_pos + 1u];
+                        const Index& i2 = indices[idx_pos + 2u];
+                        p[0]            = 'f';
+                        p[1]            = ' ';
+                        p               = WriteUInt32Fast(p + 2, static_cast<uint32_t>(i0.position_index + 1));
+                        if (RAPIDOBJ_LIKELY(i0.texcoord_index >= 0)) {
+                            *p++ = '/';
+                            p    = WriteUInt32Fast(p, static_cast<uint32_t>(i0.texcoord_index + 1));
+                        }
+                        *p++ = ' ';
+                        p    = WriteUInt32Fast(p, static_cast<uint32_t>(i1.position_index + 1));
+                        if (RAPIDOBJ_LIKELY(i1.texcoord_index >= 0)) {
+                            *p++ = '/';
+                            p    = WriteUInt32Fast(p, static_cast<uint32_t>(i1.texcoord_index + 1));
+                        }
+                        *p++ = ' ';
+                        p    = WriteUInt32Fast(p, static_cast<uint32_t>(i2.position_index + 1));
+                        if (RAPIDOBJ_LIKELY(i2.texcoord_index >= 0)) {
+                            *p++ = '/';
+                            p    = WriteUInt32Fast(p, static_cast<uint32_t>(i2.texcoord_index + 1));
+                        }
+                        p = WriteEolFast(p, crlf);
+                        idx_pos += 3u;
+                    }
+                }
+            } else if (!w_vt && !w_vn) {
+                for (size_t f = begin; f < end; ) {
+                    const size_t blk_end = std::min<size_t>(f + 64u, end);
+                    p                    = EnsureWriteCap(buf, p, (blk_end - f) * 48u + 64u);
+                    for (; f < blk_end; ++f) {
+                        p[0] = 'f';
+                        p[1] = ' ';
+                        p    = WriteUInt32Fast(p + 2, static_cast<uint32_t>(indices[idx_pos + 0u].position_index + 1));
+                        *p++ = ' ';
+                        p    = WriteUInt32Fast(p, static_cast<uint32_t>(indices[idx_pos + 1u].position_index + 1));
+                        *p++ = ' ';
+                        p    = WriteUInt32Fast(p, static_cast<uint32_t>(indices[idx_pos + 2u].position_index + 1));
+                        p    = WriteEolFast(p, crlf);
+                        idx_pos += 3u;
+                    }
+                }
+            } else {
+                for (size_t f = begin; f < end; ) {
+                    const size_t blk_end = std::min<size_t>(f + 64u, end);
+                    p                    = EnsureWriteCap(buf, p, (blk_end - f) * 112u + 64u);
+                    for (; f < blk_end; ++f) {
+                        p[0] = 'f';
+                        p[1] = ' ';
+                        p    = WriteFaceIndexTupleFast(p + 2, indices[idx_pos + 0u], w_vt, w_vn);
+                        *p++ = ' ';
+                        p    = WriteFaceIndexTupleFast(p, indices[idx_pos + 1u], w_vt, w_vn);
+                        *p++ = ' ';
+                        p    = WriteFaceIndexTupleFast(p, indices[idx_pos + 2u], w_vt, w_vn);
+                        p    = WriteEolFast(p, crlf);
+                        idx_pos += 3u;
+                    }
+                }
+            }
+            break;
+        }
 
         int32_t  cur_mat = (begin == 0) ? ctx->shape_init_mat : (mats != nullptr ? mats[begin - 1] : -2);
         uint32_t cur_sm  = (begin == 0) ? ctx->shape_init_sm : (sms != nullptr ? sms[begin - 1] : 0xFFFFFFFFu);
@@ -16347,23 +16472,170 @@ inline void WriteBatchWorker(void* raw_ctx, size_t worker_id)
     ctx->worker_lens[worker_id] = static_cast<size_t>(p - buf.data());
 }
 
+struct AsyncWritePipeline final {
+    WriteSink*                     sink{};
+    std::vector<std::vector<char>> bufs[2];
+    std::vector<size_t>            lens[2];
+    std::mutex                     mtx;
+    std::condition_variable        cv_writer;
+    std::condition_variable        cv_main;
+    bool                           slot_full[2]{ false, false };
+    size_t                         slot_active[2]{ 0, 0 };
+    bool                           stop{ false };
+    bool                           failed{ false };
+    int                            next_submit{ 0 };
+    bool                           active{ false };
+    std::thread                    writer_thread;
+
+    static void WriterThreadMain(AsyncWritePipeline* pipe) noexcept
+    {
+        int cur = 0;
+        for (;;) {
+            size_t n              = 0;
+            bool   already_failed = false;
+            {
+                std::unique_lock<std::mutex> lk(pipe->mtx);
+                while (!pipe->slot_full[cur] && !pipe->stop) {
+                    pipe->cv_writer.wait(lk);
+                }
+                if (!pipe->slot_full[cur] && pipe->stop) {
+                    break;
+                }
+                n              = pipe->slot_active[cur];
+                already_failed = pipe->failed;
+            }
+            bool ok = !already_failed;
+            if (ok) {
+                for (size_t w = 0; w < n; ++w) {
+                    if (!WriteSinkBytes(pipe->sink, pipe->bufs[cur][w].data(), pipe->lens[cur][w])) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(pipe->mtx);
+                if (!ok) {
+                    pipe->failed = true;
+                }
+                pipe->slot_full[cur] = false;
+            }
+            pipe->cv_main.notify_one();
+            cur ^= 1;
+        }
+    }
+
+    void Start(WriteSink* s, size_t max_workers, size_t init_buf_bytes)
+    {
+        sink = s;
+        for (int slot = 0; slot < 2; ++slot) {
+            bufs[slot].resize(max_workers);
+            lens[slot].assign(max_workers, 0u);
+            for (size_t w = 0; w < max_workers; ++w) {
+                bufs[slot][w].resize(init_buf_bytes);
+            }
+        }
+        active        = true;
+        writer_thread = std::thread(WriterThreadMain, this);
+    }
+
+    bool WaitSlotFree(int slot)
+    {
+        std::unique_lock<std::mutex> lk(mtx);
+        while (slot_full[slot]) {
+            cv_main.wait(lk);
+        }
+        return !failed;
+    }
+
+    bool SubmitSlot(int slot, size_t active_chunks)
+    {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (failed) {
+                return false;
+            }
+            slot_active[slot] = active_chunks;
+            slot_full[slot]   = true;
+        }
+        cv_writer.notify_one();
+        return true;
+    }
+
+    bool Drain()
+    {
+        if (!active) {
+            return true;
+        }
+        std::unique_lock<std::mutex> lk(mtx);
+        while (slot_full[0] || slot_full[1]) {
+            cv_main.wait(lk);
+        }
+        return !failed;
+    }
+
+    bool StopAndJoin()
+    {
+        if (!active) {
+            return true;
+        }
+        bool ok = true;
+        {
+            std::unique_lock<std::mutex> lk(mtx);
+            while (slot_full[0] || slot_full[1]) {
+                cv_main.wait(lk);
+            }
+            stop = true;
+            ok   = !failed;
+        }
+        cv_writer.notify_one();
+        if (writer_thread.joinable()) {
+            writer_thread.join();
+        }
+        active = false;
+        return ok;
+    }
+
+    ~AsyncWritePipeline() noexcept { StopAndJoin(); }
+};
+
 inline bool FlushParallelBatchSection(
-    WriteSink*                  sink,
-    WriteBatchCtx&              ctx,
-    size_t                      max_workers,
+    WriteSink*                      sink,
+    WriteBatchCtx&                  ctx,
+    size_t                          max_workers,
     std::vector<std::vector<char>>& worker_bufs,
-    std::vector<size_t>&        worker_lens)
+    std::vector<size_t>&            worker_lens,
+    AsyncWritePipeline*             pipe = nullptr)
 {
     if (ctx.total_items == 0) {
         return true;
     }
     const size_t total_chunks = (ctx.total_items + kWriteChunkItems - 1u) / kWriteChunkItems;
     const size_t workers      = std::min<size_t>(max_workers, total_chunks);
-    ctx.worker_bufs           = worker_bufs.data();
-    ctx.worker_lens           = worker_lens.data();
 
+    if (pipe != nullptr && pipe->active) {
+        for (size_t base_chunk = 0; base_chunk < total_chunks; base_chunk += workers) {
+            const int    slot   = pipe->next_submit;
+            const size_t active = std::min<size_t>(workers, total_chunks - base_chunk);
+            if (!pipe->WaitSlotFree(slot)) {
+                return false;
+            }
+            ctx.worker_bufs      = pipe->bufs[slot].data();
+            ctx.worker_lens      = pipe->lens[slot].data();
+            ctx.batch_base_chunk = base_chunk;
+            RunGpuWorkers(active, WriteBatchWorker, &ctx);
+            if (!pipe->SubmitSlot(slot, active)) {
+                return false;
+            }
+            pipe->next_submit = slot ^ 1;
+        }
+        return true;
+    }
+
+    ctx.worker_bufs = worker_bufs.data();
+    ctx.worker_lens = worker_lens.data();
     for (size_t base_chunk = 0; base_chunk < total_chunks; base_chunk += workers) {
-        const size_t active = std::min<size_t>(workers, total_chunks - base_chunk);
+        const size_t active  = std::min<size_t>(workers, total_chunks - base_chunk);
         ctx.batch_base_chunk = base_chunk;
         RunGpuWorkers(active, WriteBatchWorker, &ctx);
         for (size_t w = 0; w < active; ++w) {
@@ -16618,25 +16890,54 @@ inline Error WriteObjToSink(
         }
     }
 
-    // Pre-size worker scratch buffers once (bounded O(W) memory: ~3 MiB per active worker)
+    // Pre-size worker scratch buffers once (bounded O(W) memory: ~4 MiB per active worker)
     size_t max_section = std::max<size_t>({ pos_count, vt_count, vn_count });
+    size_t total_faces = 0;
+    bool   any_lp      = false;
     for (size_t si = 0; si < result.shapes.size(); ++si) {
         const size_t nf = result.shapes[si].mesh.num_face_vertices.size();
+        total_faces += nf;
         if (nf > max_section) {
             max_section = nf;
         }
+        if ((options.write_lines && !result.shapes[si].lines.num_line_vertices.empty()) ||
+            (options.write_points && !result.shapes[si].points.indices.empty())) {
+            any_lp = true;
+        }
     }
+    if (sink->kind == WriteSinkKind::String && sink->out_str != nullptr) {
+        const size_t est_bytes = pos_count * (has_colors ? 54u : 28u) + vt_count * 20u + vn_count * 28u +
+                                 total_faces * (write_vt ? (write_vn ? 44u : 32u) : 22u) + 256u;
+        sink->out_str->reserve(sink->out_str->size() + est_bytes);
+    }
+
     const size_t hw_all      = GetHardwareConcurrency();
     const size_t max_threads = options.max_threads ? std::min<size_t>(hw_all, options.max_threads) : hw_all;
     const size_t max_chunks  = (max_section + kWriteChunkItems - 1u) / kWriteChunkItems;
     const size_t max_workers = std::max<size_t>(1u, std::min<size_t>(max_threads, max_chunks));
-
-    std::vector<std::vector<char>> worker_bufs(max_workers);
-    std::vector<size_t>            worker_lens(max_workers, 0u);
-    const size_t                   init_buf_bytes =
+    const size_t init_buf_bytes =
         std::min<size_t>(std::max<size_t>(max_section, size_t(1024)), kWriteChunkItems) * 64u + 4096u;
-    for (size_t w = 0; w < max_workers; ++w) {
-        worker_bufs[w].resize(init_buf_bytes);
+
+    const bool         use_async_pipe = (sink->kind == WriteSinkKind::File) && (max_chunks > 1u) && (max_threads > 1u);
+    const size_t       eff_workers    = use_async_pipe ? std::min<size_t>(max_workers, size_t(16)) : max_workers;
+    AsyncWritePipeline async_pipe{};
+    AsyncWritePipeline* pipe_ptr = nullptr;
+
+    std::vector<std::vector<char>> worker_bufs;
+    std::vector<size_t>            worker_lens;
+    if (use_async_pipe) {
+        async_pipe.Start(sink, eff_workers, init_buf_bytes);
+        pipe_ptr = &async_pipe;
+        if (any_lp) {
+            worker_bufs.resize(1u);
+            worker_bufs[0].resize(std::min<size_t>(init_buf_bytes, 2u * 1024u * 1024u + 4096u));
+        }
+    } else {
+        worker_bufs.resize(eff_workers);
+        worker_lens.assign(eff_workers, 0u);
+        for (size_t w = 0; w < eff_workers; ++w) {
+            worker_bufs[w].resize(init_buf_bytes);
+        }
     }
 
     // 1. Positions (+ optional vertex colors)
@@ -16649,7 +16950,8 @@ inline Error WriteObjToSink(
         ctx.use_crlf    = use_crlf;
         ctx.float_fmt   = options.float_format;
         ctx.precision   = options.float_precision;
-        if (!FlushParallelBatchSection(sink, ctx, max_workers, worker_bufs, worker_lens)) {
+        if (!FlushParallelBatchSection(sink, ctx, eff_workers, worker_bufs, worker_lens, pipe_ptr)) {
+            async_pipe.StopAndJoin();
             return Error{ sink->error };
         }
     }
@@ -16664,7 +16966,8 @@ inline Error WriteObjToSink(
         ctx.use_crlf    = use_crlf;
         ctx.float_fmt   = options.float_format;
         ctx.precision   = options.float_precision;
-        if (!FlushParallelBatchSection(sink, ctx, max_workers, worker_bufs, worker_lens)) {
+        if (!FlushParallelBatchSection(sink, ctx, eff_workers, worker_bufs, worker_lens, pipe_ptr)) {
+            async_pipe.StopAndJoin();
             return Error{ sink->error };
         }
     }
@@ -16678,7 +16981,8 @@ inline Error WriteObjToSink(
         ctx.use_crlf    = use_crlf;
         ctx.float_fmt   = options.float_format;
         ctx.precision   = options.float_precision;
-        if (!FlushParallelBatchSection(sink, ctx, max_workers, worker_bufs, worker_lens)) {
+        if (!FlushParallelBatchSection(sink, ctx, eff_workers, worker_bufs, worker_lens, pipe_ptr)) {
+            async_pipe.StopAndJoin();
             return Error{ sink->error };
         }
     }
@@ -16698,12 +17002,17 @@ inline Error WriteObjToSink(
         }
 
         if (!shape.name.empty() || si > 0) {
+            if (!async_pipe.Drain()) {
+                async_pipe.StopAndJoin();
+                return Error{ sink->error };
+            }
             std::string sh_hdr;
             sh_hdr.reserve(shape.name.size() + 6u);
             sh_hdr.append("o ");
             sh_hdr.append(shape.name);
             sh_hdr.append(eol, eol_len);
             if (!WriteSinkBytes(sink, sh_hdr.data(), sh_hdr.size())) {
+                async_pipe.StopAndJoin();
                 return Error{ sink->error };
             }
         }
@@ -16740,7 +17049,8 @@ inline Error WriteObjToSink(
             ctx.write_mat          = write_mat;
             ctx.write_sm           = options.write_smoothing;
             ctx.use_crlf           = use_crlf;
-            if (!FlushParallelBatchSection(sink, ctx, max_workers, worker_bufs, worker_lens)) {
+            if (!FlushParallelBatchSection(sink, ctx, eff_workers, worker_bufs, worker_lens, pipe_ptr)) {
+                async_pipe.StopAndJoin();
                 return Error{ sink->error };
             }
 
@@ -16753,6 +17063,10 @@ inline Error WriteObjToSink(
         }
 
         if (has_lines) {
+            if (!async_pipe.Drain()) {
+                async_pipe.StopAndJoin();
+                return Error{ sink->error };
+            }
             std::vector<char>& buf = worker_bufs[0];
             char*              p   = buf.data();
             size_t             off = 0;
@@ -16778,6 +17092,7 @@ inline Error WriteObjToSink(
                 off += static_cast<size_t>(nv);
                 if (static_cast<size_t>(p - buf.data()) >= 2u * 1024u * 1024u) {
                     if (!WriteSinkBytes(sink, buf.data(), static_cast<size_t>(p - buf.data()))) {
+                        async_pipe.StopAndJoin();
                         return Error{ sink->error };
                     }
                     p = buf.data();
@@ -16785,12 +17100,17 @@ inline Error WriteObjToSink(
             }
             if (p > buf.data()) {
                 if (!WriteSinkBytes(sink, buf.data(), static_cast<size_t>(p - buf.data()))) {
+                    async_pipe.StopAndJoin();
                     return Error{ sink->error };
                 }
             }
         }
 
         if (has_pts) {
+            if (!async_pipe.Drain()) {
+                async_pipe.StopAndJoin();
+                return Error{ sink->error };
+            }
             std::vector<char>& buf = worker_bufs[0];
             char*              p   = buf.data();
             const Index*       idx = shape.points.indices.data();
@@ -16803,6 +17123,7 @@ inline Error WriteObjToSink(
                 p    = WriteEolFast(p, use_crlf);
                 if (static_cast<size_t>(p - buf.data()) >= 2u * 1024u * 1024u) {
                     if (!WriteSinkBytes(sink, buf.data(), static_cast<size_t>(p - buf.data()))) {
+                        async_pipe.StopAndJoin();
                         return Error{ sink->error };
                     }
                     p = buf.data();
@@ -16810,12 +17131,14 @@ inline Error WriteObjToSink(
             }
             if (p > buf.data()) {
                 if (!WriteSinkBytes(sink, buf.data(), static_cast<size_t>(p - buf.data()))) {
+                    async_pipe.StopAndJoin();
                     return Error{ sink->error };
                 }
             }
         }
     }
 
+    async_pipe.StopAndJoin();
     return Error{ sink->error };
 }
 
