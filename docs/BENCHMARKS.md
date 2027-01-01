@@ -12,7 +12,7 @@ This document reports verified performance and memory measurements for **Instant
 - **OS / Filesystem:** Linux (WSL2) on native `ext4` (`/tmp`, warm OS page cache; fresh subprocess per run for exact `ru_maxrss` Peak RSS; 99% idle host)
 - **C++ Compilers & Flags:** `clang++ 20 -std=c++20 -O3 -march=native -DNDEBUG` (identical flags for all C++ libraries)
 - **Engines Tested:**
-  - **InstantOBJ** (`HEAD` `8850e11`)
+  - **InstantOBJ** (Wave 6, `cd66e84`)
   - **Upstream RapidOBJ** (`guybrush77/rapidobj` `master` `ccca162`)
   - **`fast_obj`** (vendored single-threaded C parser)
   - **Blender 5.3.1** (`bpy` C++ OBJ importer `wm.obj_import(validate_meshes=False)` and exporter `wm.obj_export(export_materials=True, export_uv=True, export_normals=False)`)
@@ -30,29 +30,30 @@ This document reports verified performance and memory measurements for **Instant
 
 | Dataset | Engine / Mode | Time (ms) | Throughput | Peak RSS (MiB) | InstantOBJ Speedup |
 |---|---|---:|---:|---:|---|
-| **`sponza.obj`** | **InstantOBJ `ParseFile`** | **3.46** | **1.51 GB/s** | **11.3** | — |
-| | Upstream RapidOBJ `ParseFile` | 4.65 | 1.12 GB/s | 25.9 | **1.34× faster**, 2.3× less RSS |
-| | `fast_obj` | 7.73 | 0.68 GB/s | 8.8 | **2.23× faster** |
-| | **InstantOBJ `Parse+Triangulate`** | **3.88** | **1.35 GB/s** | **11.2** | **1.73× faster** vs Upstream `Parse+Tri` (6.72 ms) |
-| | **InstantOBJ `Parse+BuildGpuMesh`** | **7.91** | **0.66 GB/s** | **16.4** | **3.95× faster** & **28.6× less RAM** vs Blender |
-| | Blender 5.3.1 `wm.obj_import` | 31.28 | 0.17 GB/s | 469.8 | **9.04×** (`ParseFile`) / **3.95×** (`BuildGpuMesh`) |
-| **`20210601-ME-500K.obj`** | **InstantOBJ `ParseFile`** | **11.73** | **4.54 GB/s** | **80.1** | — |
-| | Upstream RapidOBJ `ParseFile` | 25.89 | 2.06 GB/s | 185.9 | **2.21× faster**, 2.3× less RSS |
-| | `fast_obj` | 57.27 | 0.93 GB/s | 45.3 | **4.88× faster** |
-| | **InstantOBJ `Parse+Triangulate`** | **14.28** | **3.73 GB/s** | **80.3** | **1.91× faster** vs Upstream `Parse+Tri` (27.25 ms) |
-| | **InstantOBJ `Parse+BuildGpuMesh`** | **57.82** | **0.92 GB/s** | **123.3** | **3.27× faster** & **5.1× less RAM** vs Blender |
-| | Blender 5.3.1 `wm.obj_import` | 188.86 | 0.28 GB/s | 625.3 | **16.1×** (`ParseFile`) / **3.27×** (`BuildGpuMesh`) |
-| **`ME_MLT_TEXTURES_9UDIM.obj`** | **InstantOBJ `ParseFile`** | **147.40** | **5.97 GB/s** | **1,536.2*** | — |
-| | Upstream RapidOBJ `ParseFile` | 302.11 | 2.91 GB/s | 1,998.0 | **2.05× faster** |
-| | `fast_obj` | 1,197.21 | 0.74 GB/s | 625.6 | **8.12× faster** |
-| | **InstantOBJ `Parse+BuildGpuMesh`** | **891.35** | **0.99 GB/s** | **1,682.6*** | **5.60× faster** & **2.1× less RAM** vs Blender |
-| | Blender 5.3.1 `wm.obj_import` | 4,993.78 | 0.18 GB/s | 3,580.7 | **33.9×** (`ParseFile`) / **5.60×** (`BuildGpuMesh`) |
-| **`ME_MLT_TEXTURES_9UDIM_U.obj`** | **InstantOBJ `ParseFile`** | **195.80** | **7.17 GB/s** | **2,350.5*** | — |
-| | Upstream RapidOBJ `ParseFile` | 411.64 | 3.41 GB/s | 2,977.9 | **2.10× faster** |
-| | `fast_obj` | 1,627.61 | 0.86 GB/s | 899.1 | **8.31× faster** |
-| | **InstantOBJ `Parse+Triangulate`** | **201.49** | **6.97 GB/s** | **2,350.5*** | **2.41× faster** vs Upstream `Parse+Tri` (486.17 ms) |
-| | **InstantOBJ `Parse+BuildGpuMesh`** | **1,148.40** | **1.22 GB/s** | **2,452.7*** | **7.10× faster** & **2.1× less RAM** vs Blender |
-| | Blender 5.3.1 `wm.obj_import` | 8,155.54 | 0.17 GB/s | 5,201.4 | **41.7×** (`ParseFile`) / **7.10×** (`BuildGpuMesh`) |
+| **`sponza.obj`** | **InstantOBJ `ParseFile`** | **1.91** | **2.74 GB/s** | **10.8** | Portable (no `-march=native`): **1.90 ms (2.75 GB/s)** |
+| | Upstream RapidOBJ `ParseFile` | 4.65 | 1.12 GB/s | 25.9 | **2.43× faster**, 2.4× less RSS |
+| | `fast_obj` | 7.73 | 0.68 GB/s | 8.8 | **4.05× faster** |
+| | **InstantOBJ `Parse+Triangulate`** | **3.33** | **1.57 GB/s** | **11.4** | **2.02× faster** vs Upstream `Parse+Tri` (6.72 ms) |
+| | **InstantOBJ `Parse+BuildGpuMesh`** | **9.07** | **0.58 GB/s** | **10.6** | **3.45× faster** & **44.3× less RAM** vs Blender |
+| | Blender 5.3.1 `wm.obj_import` | 31.28 | 0.17 GB/s | 469.8 | **16.4×** (`ParseFile`) / **3.45×** (`BuildGpuMesh`) |
+| **`20210601-ME-500K.obj`** | **InstantOBJ `ParseFile`** | **12.09** | **4.41 GB/s** | **79.4** | Portable: **12.13 ms (4.39 GB/s)** |
+| | Upstream RapidOBJ `ParseFile` | 25.89 | 2.06 GB/s | 185.9 | **2.14× faster**, 2.3× less RSS |
+| | `fast_obj` | 57.27 | 0.93 GB/s | 45.3 | **4.74× faster** |
+| | **InstantOBJ `Parse+Triangulate`** | **12.43** | **4.29 GB/s** | **79.6** | **2.19× faster** vs Upstream `Parse+Tri` (27.25 ms) |
+| | **InstantOBJ `Parse+BuildGpuMesh`** | **33.30** | **1.60 GB/s** | **90.8** | **5.67× faster** & **6.9× less RAM** vs Blender |
+| | Blender 5.3.1 `wm.obj_import` | 188.86 | 0.28 GB/s | 625.3 | **15.6×** (`ParseFile`) / **5.67×** (`BuildGpuMesh`) |
+| **`ME_MLT_TEXTURES_9UDIM.obj`** | **InstantOBJ `ParseFile`** | **117.47** | **7.49 GB/s** | **1,536.8*** | Portable: **116.63 ms (7.55 GB/s)** |
+| | Upstream RapidOBJ `ParseFile` | 302.11 | 2.91 GB/s | 1,998.0 | **2.57× faster** |
+| | `fast_obj` | 1,197.21 | 0.74 GB/s | 625.6 | **10.2× faster** |
+| | **InstantOBJ `Parse+Triangulate`** | **120.17** | **7.32 GB/s** | **1,536.7*** | Already-triangulated SIMD early-exit |
+| | **InstantOBJ `Parse+BuildGpuMesh`** | **394.20** | **2.23 GB/s** | **1,679.2*** | **12.7× faster** & **2.1× less RAM** vs Blender |
+| | Blender 5.3.1 `wm.obj_import` | 4,993.78 | 0.18 GB/s | 3,580.7 | **42.5×** (`ParseFile`) / **12.7×** (`BuildGpuMesh`) |
+| **`ME_MLT_TEXTURES_9UDIM_U.obj`** | **InstantOBJ `ParseFile`** | **174.72** | **8.03 GB/s** | **2,350.4*** | Portable: **179.55 ms (7.82 GB/s)** |
+| | Upstream RapidOBJ `ParseFile` | 411.64 | 3.41 GB/s | 2,977.9 | **2.36× faster** |
+| | `fast_obj` | 1,627.61 | 0.86 GB/s | 899.1 | **9.32× faster** |
+| | **InstantOBJ `Parse+Triangulate`** | **175.80** | **7.98 GB/s** | **2,350.8*** | **2.77× faster** vs Upstream `Parse+Tri` (486.17 ms) |
+| | **InstantOBJ `Parse+BuildGpuMesh`** | **305.15** | **4.60 GB/s** | **2,289.9*** | **26.7× faster** & **2.3× less RAM** vs Blender |
+| | Blender 5.3.1 `wm.obj_import` | 8,155.54 | 0.17 GB/s | 5,201.4 | **46.7×** (`ParseFile`) / **26.7×** (`BuildGpuMesh`) |
 
 *\*Linux `ru_maxrss` note:* On this 62 GiB host (where RAM > 4× file size keeps low-RAM page eviction off), `ru_maxrss` counts read-only `mmap` file pages (`901 MiB` for `9UDIM`, `1,437 MiB` for `9UDIM_U`). Anonymous heap memory for the parsed result is only **~635 MiB** (`9UDIM`) and **~913 MiB** (`9UDIM_U`) — `1.00×` output size.
 
@@ -64,37 +65,41 @@ None of the 4 input `.obj` files contain `vn` normals (`f v/vt` only), so Blende
 |---|---|---:|---:|---:|---:|---|
 | **`sponza.obj`** | **InstantOBJ `WriteFile` (`Fixed p=6` / `Shortest f32`)** | **23.55 / 25.97** | 0.19 / 0.17 GB/s | 4.50 | **10.8 / 11.4** | **1.19× / 1.08× faster**, 41× less RSS |
 | | Blender 5.3.1 `wm.obj_export` | 28.08 | 0.13 GB/s | 3.81 | 464.3 | Deduplicates identical `vt` |
-| **`20210601-ME-500K.obj`** | **InstantOBJ `WriteFile` (`Shortest f32` / `Fixed p=6`)** | **181.87 / 198.92** | 0.21 / 0.18 GB/s | 39.3 / 36.0 | **79.8 / 79.1** | **1.06×** (f32), 7.5× less RSS, lossless f32 |
+| **`20210601-ME-500K.obj`** | **InstantOBJ `WriteFile` (`Fixed p=6` / `Shortest f32`)** | **129.54 / 146.92** | 0.27 / 0.26 GB/s | 36.0 / 39.3 | **89.4 / 90.0** | **1.49× / 1.31× faster**, 6.7× less RSS |
 | | Blender 5.3.1 `wm.obj_export` | 192.58 | 0.18 GB/s | 36.26 | 599.9 | Fixed `%.6f` |
-| **`ME_MLT_TEXTURES_9UDIM.obj`** | **InstantOBJ `WriteFile` (`Fixed p=6` / `Shortest f32`)** | **1,586.7 / 2,796.5** | 0.55 / 0.31 GB/s | 897 / 897 | **1,534.7*** | **2.47× / 1.40× faster**, 2.3× less RSS |
+| **`ME_MLT_TEXTURES_9UDIM.obj`** | **InstantOBJ `WriteFile` (`Fixed p=6` / `Shortest f32`)** | **2,265.4 / 2,557.2** | 0.39 / 0.34 GB/s | 897 / 897 | **1,535.1*** | **1.73× / 1.53× faster**, 2.3× less RSS |
 | | Blender 5.3.1 `wm.obj_export` | 3,913.32 | 0.22 GB/s | 901.21 | 3,581.9 | Fixed `%.6f` |
-| **`ME_MLT_TEXTURES_9UDIM_U.obj`** | **InstantOBJ `WriteFile` (`Shortest f32` / `Fixed p=6`)** | **3,338.7 / 4,142.2** | 0.41 / 0.32 GB/s | 1,390 / 1,337 | **2,350.5*** | WSL2 VHDX ~400 MB/s write cap (see NVMe below) |
+| **`ME_MLT_TEXTURES_9UDIM_U.obj`** | **InstantOBJ `WriteFile` (`Shortest f32` / `Fixed p=6`)** | **3,420.0 / 4,134.9** | 0.40 / 0.32 GB/s | 1,390 / 1,337 | **2,349.8*** | WSL2 VHDX ~400 MB/s write cap (see NVMe below) |
 | | Blender 5.3.1 `wm.obj_export` | 3,507.86 | 0.37 GB/s | 1,343.37 | 5,199.2 | Fixed `%.6f` |
 
-### Native Windows NVMe Export (WD SN850X, Ryzen 9 5950X)
+### Native Windows NVMe Export (Wave 6B — WD SN850X, Ryzen 9 5950X)
 
-Without WSL2's virtual disk write ceiling, `WriteFile` scales directly with NVMe bandwidth:
+With double-buffered async I/O (`AsyncWritePipeline`) on bare-metal NVMe, `WriteFile` saturates sequential storage at **2.5 GB/s**:
 
-| Dataset | Mode | Clang 20 Win | MSVC 19.52 | Write Rate | Output Size |
+| Dataset | Mode | Clang 20 Win | MSVC 19.52 | Write Rate (Clang) | Output Size |
 |---|---|---:|---:|---:|---:|
-| `20210601-ME-500K.obj` | `Fixed p=6` | 58.74 ms | 58.74 ms | 0.60 GB/s | 36.02 MiB |
-| `20210601-ME-500K.obj` | `Shortest` (exact f32) | 69.77 ms | 69.77 ms | 0.55 GB/s | 39.29 MiB |
-| `ME_MLT_TEXTURES_9UDIM.obj` | `Fixed p=6` | **836.23 ms** | 848.91 ms | **1.05 GB/s** | 897.26 MiB |
-| `ME_MLT_TEXTURES_9UDIM_U.obj` | `Fixed p=6` | **1,163.53 ms** | 1,216.09 ms | **1.12 GB/s** | 1,337.14 MiB |
-| `ME_MLT_TEXTURES_9UDIM_U.obj` | `Shortest` (exact f32) | **1,472.34 ms** | 1,541.38 ms | **0.92 GB/s** | 1,389.93 MiB |
+| `sponza.obj` | `Fixed p=6` / `Shortest` | **11.66 / 15.98 ms** | 12.01 / 16.89 ms | 0.38 / 0.28 GB/s | 4.50 MiB |
+| `20210601-ME-500K.obj` | `Fixed p=6` | **27.24 ms** | 28.25 ms | **1.29 GB/s** | 36.02 MiB |
+| `20210601-ME-500K.obj` | `Shortest` (exact f32) | **30.09 ms** | 32.60 ms | **1.28 GB/s** | 39.29 MiB |
+| `ME_MLT_TEXTURES_9UDIM.obj` | `Fixed p=6` | **352.63 ms** | 377.26 ms | **2.48 GB/s** | 897.26 MiB |
+| `ME_MLT_TEXTURES_9UDIM.obj` | `Shortest` (exact f32) | **377.87 ms** | 390.80 ms | **2.32 GB/s** | 897.24 MiB |
+| `ME_MLT_TEXTURES_9UDIM_U.obj` | `Fixed p=6` | **519.50 ms** | 572.24 ms | **2.51 GB/s** | 1,337.14 MiB |
+| `ME_MLT_TEXTURES_9UDIM_U.obj` | `Shortest` (exact f32) | **535.68 ms** | 587.61 ms | **2.53 GB/s** | 1,389.93 MiB |
 
 ---
 
-## 2. `BuildGpuMesh` Performance (Wave 6A — Ryzen 9 5950X, Clang 20)
+## 2. `BuildGpuMesh` Performance (Wave 6A — Bare-Metal Windows, Ryzen 9 5950X)
 
 Building deduplicated compact SoA buffers (`OctahedralS16` normals + hardware F16C/NEON `Float16x2` UVs + material submeshes + parallel SIMD bounds) and optional `64v/124t` meshlets + backface culling cones into a zero-free GPU bump arena:
 
-| Dataset | Output Vertices / Tris | Compact SoA (`BuildGpuMesh`) | Compact SoA + Meshlets (`64v/124t`) | Output VRAM Footprint |
+| Dataset | Output Vertices / Tris | Compact SoA (`Clang / MSVC`) | Compact SoA + Meshlets (`Clang / MSVC`) | Output VRAM Footprint |
 |---|---:|---:|---:|---:|
 | `sponza.obj` (Apple M4 / Zen 4) | 61.4K v / 66.5K tri | **1.55 ms** (M4) / **1.37 ms** (Zen 4) | **5.44 ms** (M4) / **6.28 ms** (Zen 4) | 1.3 MiB (1.9 MiB w/ meshlets) |
-| `20210601-ME-500K.obj` (UV-seam dedup) | 456.5K v / 499.2K tri | **11.59 ms** (43.1M tri/s) | **39.29 ms** (15,491 meshlets) | 12.7 MiB (18.6 MiB w/ meshlets) |
-| `ME_MLT_TEXTURES_9UDIM.obj` (UV-seam dedup) | 9.96M v / 11.45M tri | **316.96 ms** (36.1M tri/s) | **628.97 ms** (428,022 meshlets) | 283.0 MiB (440.2 MiB w/ meshlets) |
-| `ME_MLT_TEXTURES_9UDIM_U.obj` (1:1 identity) | 11.75M v / 16.00M tri | **160.38 ms** (**99.8M tri/s**) | **706.80 ms** (587,413 meshlets) | 362.5 MiB (579.0 MiB w/ meshlets) |
+| `20210601-ME-500K.obj` (UV-seam dedup) | 456.5K v / 499.2K tri | **13.84 / 15.23 ms** (36.1M tri/s) | **38.17 / 45.43 ms** (15,491 meshlets) | 12.7 MiB (18.6 MiB w/ meshlets) |
+| `ME_MLT_TEXTURES_9UDIM.obj` (UV-seam dedup) | 9.96M v / 11.45M tri | **302.07 / 320.46 ms** (37.9M tri/s) | **662.59 / 693.64 ms** (428,022 meshlets) | 283.0 MiB (440.2 MiB w/ meshlets) |
+| `ME_MLT_TEXTURES_9UDIM_U.obj` (1:1 identity) | 11.75M v / 16.00M tri | **112.72 / 109.19 ms** (**146.5M tri/s**) | **547.62 / 599.65 ms** (587,413 meshlets) | 362.5 MiB (579.0 MiB w/ meshlets) |
+
+*(Float32 SoA on `ME_MLT_TEXTURES_9UDIM_U.obj` completes in **100.42 ms** Clang / **104.55 ms** MSVC — **159.3M tri/s**.)*
 
 ---
 

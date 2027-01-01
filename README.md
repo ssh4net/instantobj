@@ -62,13 +62,14 @@ On an AMD Ryzen 9 5950X (16C/32T, Linux ext4 cached, Clang 20 `-O3 -march=native
 
 | Dataset | InstantOBJ `ParseFile` | Upstream RapidOBJ | `fast_obj` | InstantOBJ `Parse+BuildGpuMesh` | Blender 5.3.1 `wm.obj_import` |
 |---|---:|---:|---:|---:|---:|
-| **`sponza.obj`** (5.35 MiB, 66.5K tris) | **3.46 ms** (1.51 GB/s) | 4.65 ms (1.34× slower) | 7.73 ms (2.23×) | **7.91 ms** (16.4 MiB RSS) | 31.28 ms (470 MiB RSS) |
-| **`20210601-ME-500K.obj`** (54.57 MiB, 499K tris) | **11.73 ms** (4.54 GB/s) | 25.89 ms (2.21× slower) | 57.27 ms (4.88×) | **57.82 ms** (123 MiB RSS) | 188.86 ms (625 MiB RSS) |
-| **`ME_MLT_TEXTURES_9UDIM.obj`** (901 MiB, 11.45M tris) | **147.40 ms** (5.97 GB/s) | 302.11 ms (2.05× slower) | 1,197 ms (8.12×) | **891.35 ms** (1.68 GiB RSS*) | 4,994 ms (3.58 GiB RSS) |
-| **`ME_MLT_TEXTURES_9UDIM_U.obj`** (1.44 GiB, 16.0M tris) | **195.80 ms** (7.17 GB/s) | 411.64 ms (2.10× slower) | 1,628 ms (8.31×) | **1,148.40 ms** (2.45 GiB RSS*) | 8,156 ms (5.20 GiB RSS) |
+| **`sponza.obj`** (5.35 MiB, 66.5K tris) | **1.91 ms** (2.74 GB/s) | 4.65 ms (2.43× slower) | 7.73 ms (4.05×) | **9.07 ms** (10.6 MiB RSS) | 31.28 ms (470 MiB RSS) |
+| **`20210601-ME-500K.obj`** (54.57 MiB, 499K tris) | **12.09 ms** (4.41 GB/s) | 25.89 ms (2.14× slower) | 57.27 ms (4.74×) | **33.30 ms** (90.8 MiB RSS) | 188.86 ms (625 MiB RSS) |
+| **`ME_MLT_TEXTURES_9UDIM.obj`** (901 MiB, 11.45M tris) | **117.47 ms** (7.49 GB/s) | 302.11 ms (2.57× slower) | 1,197 ms (10.2×) | **394.20 ms** (1.68 GiB RSS*) | 4,994 ms (3.58 GiB RSS) |
+| **`ME_MLT_TEXTURES_9UDIM_U.obj`** (1.44 GiB, 16.0M tris) | **174.72 ms** (8.03 GB/s) | 411.64 ms (2.36× slower) | 1,628 ms (9.32×) | **305.15 ms** (2.29 GiB RSS*) | 8,156 ms (5.20 GiB RSS) |
 
-* Peak parse throughput across tested hardware reaches **11.44 GB/s on Apple M4 NEON**, **7.60 GB/s on Ryzen 9 5950X**, **7.40 GB/s on AMD Zen 4 AVX-512BW**, and **2.03 GB/s on Raspberry Pi 5 (Cortex-A76 NEON)**.
-* Parallel `WriteFile` reaches **1.12 GB/s** on Windows NVMe (`1.16 s` for 1.34 GiB / 16M triangles).
+* Peak parse throughput across tested hardware reaches **11.44 GB/s on Apple M4 NEON**, **8.03 GB/s on Ryzen 9 5950X** (**7.82 GB/s** even in portable x86-64 builds without `-march=native`), **7.40 GB/s on AMD Zen 4 AVX-512BW**, and **2.03 GB/s on Raspberry Pi 5 (Cortex-A76 NEON)**.
+* `BuildGpuMesh` reaches **146.5M–159.3M tri/s** (`100–113 ms` for 16M triangles / 11.75M vertices) on 1:1 meshes and **37.9M tri/s** (`302 ms` for 11.45M triangles) on full UV-seam deduplication meshes.
+* Parallel `WriteFile` with double-buffered async I/O reaches **2.53 GB/s** on Windows NVMe (**535.7 ms** for a lossless 1.39 GiB / 16M-triangle export; **519.5 ms** at `Fixed p=6`).
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete methodology, apples-to-apples Blender 5.3.1 export results, GPU mesh numbers, and multi-architecture fleet data.
 
